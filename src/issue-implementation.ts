@@ -4,11 +4,11 @@ import {implementationChoice,implementationPolicySource,implementationProjectFil
 import {selectedProviderOptions,type AIRuntimeChoice} from './ai-settings.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import {assertFirstSendFilesSync,checkFirstSendFiles,forgetEndedFirstSendReplacements,recordEndedFirstSendReplacement,ImplementationIssueSourceError,type FirstSendProof} from './implementation-first-send.js';
-import {requireValidationFailure,verifyValidationFiles,checkValidationWorkspace,validValidationCorrectionDirectory,captureCorrectionBootstrap,type CorrectionBootstrapEvidence,type ValidationFailureProof,readFailedValidationTests,readLatestProjectToolValidation,assertFixedWorkspaceSnapshot} from './implementation-validation.js';
+import {checkSupplementSetups,requireValidationFailure,verifyValidationFiles,checkValidationWorkspace,validValidationCorrectionDirectory,captureCorrectionBootstrap,type CorrectionBootstrapEvidence,type ValidationFailureProof,readFailedValidationTests,readLatestProjectToolValidation,assertFixedWorkspaceSnapshot} from './implementation-validation.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
 import {mkdir,writeFile,readdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
-import {join} from 'node:path';
+import {basename,join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {save} from './live-process.js';
@@ -22,7 +22,7 @@ import type {EndedRepairSupplement} from './project-chat.js';
 import type {ScopeBody} from './authority-contract.js';
 import type {RepairPlan} from './repair.js';
 import {assertEndedHostCurrent,requireEndedHostProof,type EndedHostFailureProof} from './implementation-readonly-failure.js';
-import {assertWorkCurrent} from './project-work-current.js';
+import {assertWorkCurrent,workCurrentCheckBytes} from './project-work-current.js';
 import type {CodexApiAccount} from './live-codex.js';
 
 type Row=Record<string,any>;
@@ -44,7 +44,7 @@ async function implementationBillingRoute(plan:RepairPlan,request:Implementation
  const checksCurrentSubscription=billing?.mode==='existing_subscription_only'&&
    !!request.continuation?.amendment&&(!choice||choice.tool==='codex');
  if(billing?.usageCreditsEnabled!==false||!Number.isFinite(age)||age< -60000||age>86400000&&!checksCurrentSubscription||
-    hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('implementation_billing_unavailable');
+    hash(await regular(billing.evidence,basename(billing.evidence)==='check.json'?workCurrentCheckBytes:undefined))!==billing.evidenceSha256)throw new Error('implementation_billing_unavailable');
  if(billing.mode==='existing_subscription_only')return {accountRoute:'subscription' as const};
  if(billing.mode!=='selected_native_account'||!request.nativeExecution||
     (choice&&choice.tool!=='codex'&&(request.nativeExecution!=='inherit'||choice.tool!=='gemini'&&choice.tool!=='opencode')))
@@ -467,17 +467,18 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
 /** A single further turn on the very same interrupted native session, with
  * the original request, candidate base, checkout and permissions retained. */
 export async function runNativeSupplementRecovery(proof:EndedHostFailureProof,request:ImplementationRequest,manifest:Row,
-  ref:SupplementRecoveryReference,input:string,external:ImplementationGate){
+  ref:SupplementRecoveryReference,input:string,external:ImplementationGate&{priorSetups?:string[];beforeNativeLaunch?:()=>void}){
  const {record,initial,current}=requireEndedHostProof(proof),plan=proof.plan as RepairPlan;
  const operation=record.operationRoot,directory=join(operation,'supplement-recovery');
  const native=request.nativeExecution,choice=implementationChoice(request,plan,manifest);
  if(!native||choice&&choice.tool!=='codex'||!request.continuation?.amendment||request.continuation.endedRepair||
-    ref.proofSha256!==proof.proofSha256||ref.inputSha256!==hash(input)||ref.nativeDirectory!==join(directory,'native'))
+    ref.proofSha256!==proof.proofSha256||ref.inputSha256!==hash(input)||
+    checkSupplementSetups({...ref,nativeDirectory:join(directory,'native')},external.priorSetups??[]).next.nativeDirectory!==ref.nativeDirectory)
    throw new Error('implementation_supplement_recovery_binding_changed');
  const {codexApiAccount}=await implementationBillingRoute(plan,request,choice);
  const grant=JSON.parse((await regular(plan.grant)).toString()) as Grant;
  validateProjectContract(plan.project!,grant);
- await mkdir(directory,{mode:0o700});
+ await mkdir(directory,{mode:0o700,recursive:true});
  let writer:RepairTools|undefined,lease:Awaited<ReturnType<typeof acquireWorkspace>>|undefined;
  let session:BoundedCodexSession|undefined;
  const refresh=async()=>{await external.refresh();if(await exists(join(operation,'revoked.json')))throw new Error('repair_revoked');};
@@ -497,7 +498,7 @@ export async function runNativeSupplementRecovery(proof:EndedHostFailureProof,re
      operation,candidate:plan.candidate,role:'implementer',system:manifest.prompt.system,inputManifestSha256:manifest.inputManifestSha256,
      scopeSource:plan.scopeSource,arrangementSource:'Continue one verified interrupted supplement in its original assigned checkout',
      disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,
-     timeoutMs:ref.reportWaitMs,executionKind:plan.executionKind??'native_capture',
+     timeoutMs:ref.reportWaitMs,executionKind:plan.executionKind??'native_capture',beforeNativeLaunch:external.beforeNativeLaunch,
      nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),resumeInterruptedFrom:ref.capture,
        rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation',
        ...(external.nativeCommandSession?{commandApproval:true}:{}),
@@ -511,7 +512,7 @@ export async function runNativeSupplementRecovery(proof:EndedHostFailureProof,re
    },refresh);
    const report=await session.turn(input,plan.candidate,implementationOutputSchema(plan.candidate.H));
    await session.close();session=undefined;
-   if(!writer||!lease||!['implemented','no_change'].includes(report.decision)||
+   if(!writer||!lease||!['implemented','no_change','needs_owner'].includes(report.decision)||
       !ownedProcessGroupEnded(JSON.parse((await regular(join(ref.nativeDirectory,'process.json'))).toString()).pid))
      throw new Error('implementation_supplement_recovery_complete_report_required');
    const capture=await readImplementationCapture(request,plan,manifest,ref.nativeDirectory,operation);
@@ -519,6 +520,18 @@ export async function runNativeSupplementRecovery(proof:EndedHostFailureProof,re
    if(capture.binding.sessionId!==ref.sessionId||capture.turns.length!==1||
       canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(report))throw new Error('implementation_complete_capture_required');
    const observed=await writer.observeEndedNativeChanges(),changed=writer.writableChanges(observed);
+   const returned={requestId:request.id,task:request.task,H0:plan.project!.sourceCandidate.H,
+     changed,treeSha256:treeHash(observed),report,sessionId:ref.sessionId,completeCapture:true,newNativeContext:false,
+     nativeSessionResumed:true,supplementRecovery:ref,formalReview:false,published:false,userAccepted:false,
+     nativeRuntime:await readImplementationNativeRuntime(ref.nativeDirectory,native,request,plan,manifest)};
+   if(report.decision==='needs_owner'){
+     if(changed.length||returned.treeSha256!==record.initialTreeSha256)throw new Error('implementation_report_change_mismatch');
+     const result={...returned,status:'owner_decision_required' as const,H1:null};
+     await writer.check();
+     save(join(directory,'result.json'),result);writer.phase='closed';
+     await releaseWorkspace(plan.workspace,lease,result.status);
+     return result;
+   }
    const unchanged=report.decision==='no_change';
    if(unchanged!==!changed.length)throw new Error('implementation_report_change_mismatch');
    // The original capture was sealed in tool order. The resume has no test
@@ -531,11 +544,7 @@ export async function runNativeSupplementRecovery(proof:EndedHostFailureProof,re
    const testsDirectory=reuse?.directory??join(directory,'post-repair');
    const tests=reuse?.result??await testProject(plan.workspace,testsDirectory,plan.project!,testGate);
    if(!tests.executionHealthy)throw new Error('project_test_environment_or_capture_failed');
-   const common={requestId:request.id,task:request.task,H0:plan.project!.sourceCandidate.H,
-     changed,treeSha256:treeHash(observed),tests,testsDirectory,
-     modelTests:projectModelTestResult(tests),report,sessionId:ref.sessionId,completeCapture:true,newNativeContext:false,
-     nativeSessionResumed:true,supplementRecovery:ref,formalReview:false,published:false,userAccepted:false,
-     nativeRuntime:await readImplementationNativeRuntime(ref.nativeDirectory,native,request,plan,manifest)};
+   const common={...returned,tests,testsDirectory,modelTests:projectModelTestResult(tests)};
    if(!tests.passed||unchanged){
      const evidence=await readFailedValidationTests(testsDirectory,plan,false);
      if(treeHash(evidence.tested)!==common.treeSha256||canonical(evidence.result)!==canonical(tests)||

@@ -6,12 +6,12 @@ import {implementationFirstInput} from './implementation-first-input.js';
 import type {RepairPlan} from './repair.js';
 import {replayImplementationWrite} from './implementation-edits.js';
 import {implementationEditProfile,replacementText} from './repair-edits.js';
-import {implementationPolicySource,implementationTools,readExternalImplementation,readImplementationCapture,verifyImplementationModel} from './implementation-ai.js';
+import {type SupplementRecoveryReference,implementationPolicySource,implementationTools,readExternalImplementation,readImplementationCapture,verifyImplementationModel} from './implementation-ai.js';
 import {readdir} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {canonical,samples} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,exists,tree,treeHash,scopeChanges,changedWorkspacePaths,processState,ownedProcessGroupEnded,checkRepairIndex,projectTestNamespace,indexedFileStat,projectFilePath,type Tree,type Grant,type Lease} from './repair-workspace.js';
+import {regular,exists,gitReadOnly,tree,treeHash,scopeChanges,changedWorkspacePaths,processState,ownedProcessGroupEnded,checkRepairIndex,projectTestNamespace,indexedFileStat,projectFilePath,type Tree,type Grant,type Lease} from './repair-workspace.js';
 import {checkProjectOutputs,projectTestPlan,projectModelTestResult} from './project-repair.js';
 import {dockerTerminalEvidence,dockerEvidenceMatches} from './docker-sandbox.js';
 import {implementationOutputSchema} from './repair-native.js';
@@ -148,6 +148,9 @@ export function requireValidationFailure(p:ValidationFailureProof){if(issued.get
 export async function observeValidationFailure(s:Row,projectFilesReadback=false,logSelection?:ValidationLogSelection):Promise<ValidationReadback>{
  const fixed=s.plan,op=fixed.operationRoot,planBytes=await regular(fixed.path),plan=JSON.parse(planBytes.toString()),initial=await json(join(op,'initial-tree.json')),manifest=await json(join(op,'input-manifest.json')),{inputManifestSha256,...original}=manifest;
  const projectFiles=fixed.request.workspaceRequest.projectFiles===true,nativeProject=typeof fixed.request.nativeExecution==='string';
+ // Only a previously sealed, byte-for-byte matching failure may outlive
+ // its PIDs. A display proof never authorizes a correction or closure.
+ const use:ValidationUse=projectFiles&&(projectFilesReadback||logSelection)&&s.validationFailure?'recorded':'execution';
  if(projectFiles!==Boolean(plan.project?.projectFiles))throw new Error('implementation_validation_original_changed');
  if(hash(planBytes)!==fixed.sha256||(!projectFiles&&plan.project?.materialView!=='selected_files')||canonical(manifest.request)!==canonical(fixed.request)||manifest.planSha256!==fixed.sha256||hash(canonical(original))!==inputManifestSha256)throw new Error('implementation_validation_original_changed');
  const grant:Grant=await json(plan.grant);if(projectFiles&&(!grant.projectFiles||grant.allowedPaths.length||canonical(grant.projectFiles.protectedPaths)!==canonical(fixed.request.workspaceRequest.protectedPaths)||canonical(plan.project.protectedPaths)!==canonical(grant.projectFiles.protectedPaths)))throw new Error('implementation_validation_original_changed');
@@ -162,7 +165,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
    report=JSON.parse(capture.turns[0]?.final?.text??'null'),nativeProcess=await json(join(native,'process.json'));
  const tools=await verifyImplementationModel(fixed.request,plan,manifest,native);
  const unchanged=projectFiles&&report?.decision==='no_change';
- if(capture.turns.length!==1||capture.binding.role!=='implementer'||capture.binding.run!==op||capture.binding.inputManifestSha256!==inputManifestSha256||!unchanged&&report?.decision!=='implemented'||report.candidateH!==plan.candidate.H||processState(nativeProcess.pid)!=='ended'||nativeProject&&!ownedProcessGroupEnded(nativeProcess.pid))throw new Error('implementation_validation_capture_unknown');
+ if(capture.turns.length!==1||capture.binding.role!=='implementer'||capture.binding.run!==op||capture.binding.inputManifestSha256!==inputManifestSha256||!unchanged&&report?.decision!=='implemented'||report.candidateH!==plan.candidate.H||use==='execution'&&(processState(nativeProcess.pid)!=='ended'||nativeProject&&!ownedProcessGroupEnded(nativeProcess.pid)))throw new Error('implementation_validation_capture_unknown');
  if(!acp){
   const inputs=await json(join(native,'inputs.json')),sent=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x)),start=sent.filter(x=>x.method==='thread/start'||nativeProject&&x.method==='thread/resume');
   if(inputs.length!==1||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate)||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||start.length!==1||!nativeProject&&(start[0].params.baseInstructions!==manifest.prompt.system||canonical(start[0].params.dynamicTools)!==canonical(tools)))throw new Error('implementation_validation_capture_unknown');
@@ -173,16 +176,18 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
       input!==implementationFirstInput(fixed.request,plan as RepairPlan,initial,null,JSON.parse(input).validationDefinition,manifest.writeHandoffVersion))throw new Error('implementation_validation_capture_unknown');
   }
  }
- if(await exists(join(native,'native-tool-transports.json'))){for(const t of await json(join(native,'native-tool-transports.json'))){if(t.appServerPid!==nativeProcess.pid||!Array.isArray(t.observedHelperPids))throw new Error('implementation_validation_child_active_or_unknown');for(const pid of t.observedHelperPids){if(!Number.isSafeInteger(pid)||pid<=0||(await json(join(native,'tool-host-'+pid,'process.json'))).pid!==pid||processState(pid)!=='ended')throw new Error('implementation_validation_child_active_or_unknown');}}}
- await registeredChildrenEnded(native,op,plan.workspace,plan.project.testPlanSha256);
- await registeredChildrenEnded(join(op,'attempt-1'),op,plan.workspace,plan.project.testPlanSha256);
+ if(await exists(join(native,'native-tool-transports.json'))){for(const t of await json(join(native,'native-tool-transports.json'))){if(t.appServerPid!==nativeProcess.pid||!Array.isArray(t.observedHelperPids))throw new Error('implementation_validation_child_active_or_unknown');for(const pid of t.observedHelperPids){if(!Number.isSafeInteger(pid)||pid<=0||(await json(join(native,'tool-host-'+pid,'process.json'))).pid!==pid||use==='execution'&&processState(pid)!=='ended')throw new Error('implementation_validation_child_active_or_unknown');}}}
+ if(use==='execution'){
+  await registeredChildrenEnded(native,op,plan.workspace,plan.project.testPlanSha256);
+  await registeredChildrenEnded(join(op,'attempt-1'),op,plan.workspace,plan.project.testPlanSha256);
+ }
  const failurePath=s.firstInputContinuation?join(op,'first-input/failure.json'):join(op,'failure.json');
  const failure=await json(failurePath);
  if(failure.reason!=='implementation_registered_tests_failed')throw new Error('implementation_validation_failure_reason_unknown');
- const originalTest=projectFiles&&failure.projectValidationCallId!==undefined?await readLatestProjectToolValidation(op,native,plan,logSelection):null;
+ const originalTest=projectFiles&&failure.projectValidationCallId!==undefined?await readLatestProjectToolValidation(op,native,plan,logSelection,undefined,use):null;
  if(originalTest&&(originalTest.callId!==failure.projectValidationCallId||originalTest.result.passed))throw new Error('implementation_validation_test_unknown');
  const testsDirectory=originalTest?.directory??join(op,'attempt-1/post-repair-1');
- const tests=originalTest??await readFailedValidationTests(testsDirectory,plan,true,logSelection);
+ const tests=originalTest??await readFailedValidationTests(testsDirectory,plan,true,logSelection,use);
  const changed=projectFiles?changedWorkspacePaths(initial,tests.tested,grant):scopeChanges(initial,tests.tested,fixed.request.workspaceRequest.allowedPaths);
  if((unchanged?changed.length!==0||!originalTest&&!nativeProject:!changed.length)||plan.project.protectedPaths.some((p:string)=>initial[p]?.sha256!==tests.tested[p]?.sha256))throw new Error('implementation_validation_tree_changed');
  const callsDirectory=join(op,'calls'),nativeWorkingTree=join(op,'native-working-tree.json');
@@ -201,7 +206,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
    throw new Error('implementation_validation_calls_unknown');
  if(nativeProject&&pairs.length&&!originalTest){
    // A post-turn test is justified only after a different final snapshot.
-   const latest=await readLatestProjectToolValidation(op,native,plan);
+   const latest=await readLatestProjectToolValidation(op,native,plan,undefined,undefined,use);
    if(treeHash(latest.tested)===treeHash(tests.tested))throw new Error('implementation_validation_calls_unknown');
  }
  let expected=structuredClone(nativeProject?tests.tested:initial) as Tree;
@@ -215,7 +220,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
     if(!/^[A-Za-z0-9_-]{1,128}$/.test(c.request.callId)||canonical(c.request.arguments)!=='{}')
       throw new Error('implementation_validation_calls_unknown');
     const dir=join(op,'tests','tool-'+c.request.callId);
-    const original=await readFailedValidationTests(dir,plan,false);
+    const original=await readFailedValidationTests(dir,plan,false,undefined,use);
     if(c.afterTreeSha256!==treeHash(original.tested)||
        canonical(JSON.parse(c.response.contentItems[0].text))!==canonical(projectModelTestResult(original.result)))
       throw new Error('implementation_validation_calls_unknown');
@@ -227,7 +232,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
     expected=replayImplementationWrite(expected,c.request,c,grant.allowedPaths,implementationEditProfile(fixed.request,plan,manifest),grant.projectFiles);
    }
    else if(c.request.tool==='tongxu_replace_file'){const p=c.request.arguments.path;if(!fixed.request.workspaceRequest.allowedPaths.includes(p)||c.status!=='applied'||expected[p]?.sha256!==c.beforeSha256||c.request.arguments.expectedSha256!==c.beforeSha256||hash(c.beforeText)!==c.beforeSha256||hash(c.afterText)!==c.afterSha256||replacementText(c.request.arguments,Buffer.from(c.beforeText),implementationEditProfile(fixed.request,plan,manifest))!==c.afterText||c.beforeExecutable!==expected[p]?.executable||c.afterExecutable!==expected[p]?.executable)throw new Error('implementation_validation_unregistered_change');expected[p]={...expected[p]!,text:plan.editProfile?new TextDecoder('utf8',{fatal:true}).decode(Buffer.from(c.afterText)):c.afterText,sha256:c.afterSha256,bytes:Buffer.byteLength(c.afterText)};}
-   if(c.request.tool==='tongxu_run_tests'){const directory=join(op,'tests','tool-'+c.request.callId);testDirectories.add(directory);const t=await readFailedValidationTests(directory,plan,false);if(treeHash(t.tested)!==treeHash(expected)||canonical(JSON.parse(c.response.contentItems[0].text))!==canonical(projectModelTestResult(t.result)))throw new Error('implementation_validation_calls_unknown');}
+   if(c.request.tool==='tongxu_run_tests'){const directory=join(op,'tests','tool-'+c.request.callId);testDirectories.add(directory);const t=await readFailedValidationTests(directory,plan,false,undefined,use);if(treeHash(t.tested)!==treeHash(expected)||canonical(JSON.parse(c.response.contentItems[0].text))!==canonical(projectModelTestResult(t.result)))throw new Error('implementation_validation_calls_unknown');}
    if(c.afterTreeSha256!==treeHash(expected))throw new Error('implementation_validation_unregistered_change');
  }
  if(inspected.size!==calls.length)throw new Error('implementation_validation_calls_unknown');
@@ -245,7 +250,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  // Display-only proof never enters the set accepted by correction or closure.
  if(projectFiles&&logSelection)return {...proof,log:tests.log};
  if(projectFiles&&projectFilesReadback)return {...proof,readback:{
-  diff:await gitRead(join(testsDirectory,'work'),['diff','--no-ext-diff','--no-textconv','--no-renames','--binary',plan.candidate.H,tests.result.H,'--']),
+  diff:await gitReadOnly(join(testsDirectory,'work'),['diff','--no-ext-diff','--no-textconv','--no-renames','--binary',plan.candidate.H,tests.result.H,'--']),
   tests:{...projectModelTestResult(tests.result),tools:tests.result.tools.map((tool:Row,index:number)=>({id:tool.id,status:tool.status,exitCode:tool.exitCode,stdout:tool.stdout,stderr:tool.stderr,...tests.originals[index]})),unexecutedTools:tests.unexecutedTools}
  }};
  issued.set(proof,hash(canonical(record)));return proof;
@@ -365,6 +370,10 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
  const refusal=correctionFile(path+'-bootstrap-failure.json',65536);
  if(canonical(JSON.parse(refusal.toString()))!==canonical({reason,automaticRetry:false,originalFilesPreserved:true}))
    unknownCorrectionBootstrap();
+ return closedBootstrap(path,phase,reason,inputSha256,refusal,external);
+}
+function closedBootstrap(path:string,phase:CorrectionBootstrapEvidence['phase'],reason:string,inputSha256:string,
+ refusal:Buffer,external?:ExternalBootstrap,supplement?:SupplementRecoveryReference,recorded=false):CorrectionBootstrapEvidence{
  const names=existsSync(path)?correctionNames(path):null,files:Record<string,string>|null=names?{}:null;
  if(names?.includes('workspace')){
    if(correctionNames(join(path,'workspace')).length)unknownCorrectionBootstrap();
@@ -394,9 +403,9 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
  const nativeWorkspace=join(dirname(dirname(dirname(path))),'workspace');
  const correctWorkspace=external?!files?.workspace&&launch.cwd===nativeWorkspace&&ownedProcessGroupEnded(process.pid):
    files?.workspace?launch.cwd===join(path,'workspace'):
-   launch.cwd===nativeWorkspace&&canonical(launch.args)===canonical(['app-server','--listen','stdio://'])&&ownedProcessGroupEnded(process.pid);
+   launch.cwd===nativeWorkspace&&canonical(launch.args)===canonical(['app-server','--listen','stdio://'])&&(recorded||ownedProcessGroupEnded(process.pid));
  if(!correctWorkspace||launch.status!=='launch_registered'||!Number.isFinite(Date.parse(launch.startedAt))||
-    process.status!=='spawn_attempted'||!Number.isSafeInteger(process.pid)||process.pid<=0||processState(process.pid)!=='ended'||
+    process.status!=='spawn_attempted'||!Number.isSafeInteger(process.pid)||process.pid<=0||!recorded&&processState(process.pid)!=='ended'||
     !Number.isFinite(Date.parse(exit.at))||Date.parse(exit.at)<Date.parse(launch.startedAt)||exit.code!==0||exit.signal!==null||
     capture.status!=='complete'||capture.failure!==null)unknownCorrectionBootstrap();
  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt']){
@@ -421,6 +430,14 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
    if(binding.role!=='implementer'||binding.run!==dirname(dirname(path))||binding.workspace!==launch.cwd||
       typeof binding.threadId!=='string'||binding.threadId!==thread.thread?.id||
       typeof binding.sessionId!=='string'||binding.sessionId!==thread.thread?.sessionId)unknownCorrectionBootstrap();
+   if(supplement){
+     const link=read('implementation-resume.json');
+     if(files?.workspace||attachments.length!==1||history.length!==2||sent.some(frame=>frame.method==='thread/start')||
+        originals.has('inputs.json')||originals.has('turn-1-intent.json')||
+        binding.sessionId!==supplement.sessionId||binding.threadId!==attachments[0].params.threadId||
+        canonical(link.interruption)!==canonical(supplement.capture)||link.proofSha256!==hash(canonical(supplement.capture)))
+       unknownCorrectionBootstrap();
+   }
    if(originals.has('inputs.json')||originals.has('turn-1-intent.json')){
      const inputs=read('inputs.json'),intent=read('turn-1-intent.json'),input=inputs[0];
      const logicalInput=files?.workspace?input?.input:canonical(JSON.parse(input?.input).taskAndEvidence);
@@ -438,6 +455,46 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
    unknownCorrectionBootstrap();
  }
  return {phase,reason,files,refusalSha256:hash(refusal),pid:process.pid};
+}
+
+// A retry preserves each closed, setup-only transport at its original
+// location. Its identity derives from the sealed preceding captures.
+export function supplementTransport(ref:SupplementRecoveryReference,prior:string[]){
+ return prior.length?{...ref,nativeDirectory:ref.nativeDirectory+'-retry-'+hash(canonical(prior))}:ref;
+}
+function supplementSetupDigest(path:string,ref:SupplementRecoveryReference,reason?:string,recorded=false){
+ const refusal=correctionFile(join(path,'native-boundary-failure.json'),65536);
+ const observed=JSON.parse(refusal.toString()).reason;
+ if(typeof observed!=='string'||!observed||reason!==undefined&&observed!==reason)unknownCorrectionBootstrap();
+ return hash(canonical(closedBootstrap(path,'before_input',observed,ref.inputSha256,refusal,undefined,ref,recorded)));
+}
+export function checkRecordedSupplementSetups(ref:SupplementRecoveryReference,sealed:string[]){
+ const prior:string[]=[];
+ for(const digest of sealed){
+   const path=supplementTransport(ref,prior).nativeDirectory;
+   if(supplementSetupDigest(path,ref,undefined,true)!==digest)unknownCorrectionBootstrap();
+   prior.push(digest);
+ }
+ return supplementTransport(ref,sealed);
+}
+export function checkSupplementSetups(ref:SupplementRecoveryReference,sealed:string[],options:{failure?:string;active?:string}={}){
+ const root=dirname(ref.nativeDirectory);
+ const names=lstatSync(root,{throwIfNoEntry:false})?correctionNames(root):[];
+ const digests:string[]=[];
+ const prior:string[]=[];
+ const count=names.length-Number(!!options.active);
+ if(count<sealed.length||count>sealed.length+Number(!!options.failure))unknownCorrectionBootstrap();
+ for(let index=0;index<count;index++){
+   const path=supplementTransport(ref,digests).nativeDirectory;
+   const digest=supplementSetupDigest(path,ref,index===sealed.length?options.failure:undefined);
+   if(index<sealed.length&&sealed[index]!==digest)unknownCorrectionBootstrap();
+   digests.push(digest);prior.push(path);
+ }
+ const next=supplementTransport(ref,digests);
+ if(options.active&&(options.active!==next.nativeDirectory||!lstatSync(options.active).isDirectory()||realpathSync(options.active)!==options.active))unknownCorrectionBootstrap();
+ const expected=[...prior.map(path=>basename(path)),...(options.active?[basename(options.active)]:[])];
+ if(canonical(names)!==canonical(expected.sort()))unknownCorrectionBootstrap();
+ return {next,prior,digests};
 }
 
 export function checkCorrectionBootstraps(operation:string,attempts:CorrectionBootstrapAttempt[],active?:string){

@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {join} from 'node:path';
 import {readFile,writeFile} from 'node:fs/promises';
+import {ProjectWork} from '../../src/project-work.js';
+import {ProjectWorkStore} from '../../src/project-work-store.js';
 import {randomUUID} from 'node:crypto';
 import {formalFixture} from '../w5/formal-round-fixture.js';
 import {firstCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {runProjectIssueDraft,readProjectIssueDraft} from '../../src/project-issue-draft.js';
 import type {BoundedCodexSession} from '../../src/repair-native.js';
 
-for(const mode of ['history','writer','author-refusal','plan-refusal','permission'] as const)
+for(const mode of ['history','writer','author-refusal','plan-refusal','permission','stop'] as const)
 test('native draft and acceptance plan: '+mode,async t=>{
  const f=await formalFixture(t),bin=f.n.config.codexExecutable;
  const {H,repository}=f.live.candidate;
@@ -18,12 +20,17 @@ test('native draft and acceptance plan: '+mode,async t=>{
  const result="finish({candidateH:'"+H+"',...(m.params.outputSchema.properties.title?{title:'Export reports'}:{}),report:'Verify the download.'});return;";
  const action=mode.endsWith('refusal')?`if(!!m.params.outputSchema.properties.title===${mode==='author-refusal'}){
    emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'failed',error:{codexErrorInfo:'cyberPolicy',message:'Original draft refusal.'}}}});return;}`+result:
-   mode==='permission'?`waiting=m;emit({id:'confirm',method:'item/commandExecution/requestApproval',params:{threadId:thread.id,turnId:current,itemId:'check-node',command:'node --version',cwd:thread.cwd}});return;`:result;
+   mode==='permission'||mode==='stop'?`waiting=m;emit({id:'confirm',method:'item/commandExecution/requestApproval',params:{threadId:thread.id,turnId:current,itemId:'check-node',command:'node --version',cwd:thread.cwd}});return;`:result;
  assert.ok(code.includes(marker));
  await writeFile(bin,code.replace(marker,action+marker)
    .replace("rl.on('line',","let waiting;rl.on('line',")
    .replace("const m=JSON.parse(line);","let m=JSON.parse(line);if(!m.method&&m.id==='confirm'){if(m.result.decision!=='accept')throw Error('unexpected response');m=waiting;"+result+"}"));
- const dir=join(f.root,'issue'),requestId=randomUUID();
+ const requestId=randomUUID(),dir=join(f.root,requestId);
+ const scope={repository:{id:1,nodeId:'fixture',fullName:repository,defaultHead:H},account:{id:2}};
+ const store=await ProjectWorkStore.open(f.root);t.after(()=>store.close());
+ const work=Object.assign(Object.create(ProjectWork.prototype),{store,issueProposals:new Map(),issueDraftRoot:()=>f.root,
+   verify:async()=>{},selectedWorkflow:()=>{throw Error('must not select a new workflow');}});
+ const goal='Export',body={requestId,goal};
  const read=()=>readProjectIssueDraft(dir,requestId,repository);
  const sessions:BoundedCodexSession[]=[];
  const run=()=>runProjectIssueDraft(dir,{requestId,repository,head:H,goal:'Export'},f.n.config,async()=>{},()=>{},
@@ -31,6 +38,20 @@ test('native draft and acceptance plan: '+mode,async t=>{
  const original=process.kill;
  const occupied=()=>t.mock.method(process,'kill',(pid:number,signal?:number|string)=>
    pid<0&&signal===0?true:original(pid,signal as NodeJS.Signals));
+ if(mode==='stop'){
+   store.registerIssueProposal(scope as any,requestId,goal,H,firstCodingWorkflowRevision);
+   const pending=run(),ended=assert.rejects(pending);
+   for(let i=0;i<500&&!sessions[0]?.currentCommandApproval();i++)await new Promise(r=>setTimeout(r,10));
+   assert.ok(sessions[0]?.currentCommandApproval());
+   work.issueProposals.set(dir,{session:sessions[0],promise:pending});
+   await work.stopIssueDraft(scope,requestId);
+   await ended;
+   assert.equal(sessions.length,1);
+   assert.equal((await work.issueDraftState(scope)).state,'stopped');
+   assert.equal((await work.draftIssue(scope,body)).state,'stopped');
+   assert.throws(()=>store.sealIssueProposal(scope as any,requestId,'0'.repeat(64)),/original_changed/);
+   return;
+ }
  if(mode==='writer'){
    const mock=occupied();
    try{await assert.rejects(run(),/project_issue_draft_original_changed/);}finally{mock.mock.restore();}
@@ -58,6 +79,21 @@ test('native draft and acceptance plan: '+mode,async t=>{
  }else await run();
  const result1=await read();assert.equal(result1?.state,'ready');
  const before=await f.calls(),mock=occupied();
+ if(mode==='history'){
+   // Both authors have returned, but the workbench has not committed the draft receipt.
+   store.registerIssueProposal(scope as any,requestId,goal,H,firstCodingWorkflowRevision);
+   const reopen=await ProjectWorkStore.open(f.root);t.after(()=>reopen.close());
+   work.store=reopen;
+   assert.equal(reopen.issueProposal(scope as any,requestId)?.workflow_revision,firstCodingWorkflowRevision);
+   assert.throws(()=>reopen.registerIssueProposal(scope as any,requestId,goal,H,'a'.repeat(40)),/original_changed/);
+   assert.equal((await work.issueDraftState(scope)).needsSeal,true);
+   await assert.rejects(work.beginIssuePublication(scope,{requestId}),/original_changed/);
+   await assert.rejects(work.draftIssue(scope,{requestId:randomUUID(),goal,sealOnly:true}),/original_changed/);
+   assert.equal((await work.draftIssue(scope,{...body,sealOnly:true})).bodySha256,result1.bodySha256);
+   assert.equal((await work.issueDraftState(scope)).needsSeal,undefined);
+   assert.deepEqual(await work.beginIssuePublication(scope,{requestId}),{publicationPending:true});
+   assert.deepEqual(await f.calls(),before);
+ }
  try{
    assert.deepEqual(await read(),result1);
    for(const seat of ['author','plan']){

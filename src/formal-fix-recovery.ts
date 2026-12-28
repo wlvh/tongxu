@@ -88,7 +88,7 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   };
   const correctnessReports=laneReports('correctness'),impactReports=laneReports('impact');
   const review=correctnessReports.at(-1)!,peerReview=impactReports.at(-1)!;
-  const batch=dualReviewDecision(request,correctnessReports,impactReports).batch??unknown();
+  const batch=dualReviewDecision(request,correctnessReports,impactReports,{round,stages}).batch??unknown();
   const exchanges=stages.filter(s=>s.returned&&/^fact-[1-3]$/.test(s.stage.key.slice(prefix.length))&&s.stage.key.startsWith(prefix));
   const exchangeRounds=exchanges.length;
   if(!exchangeRounds)unknown();

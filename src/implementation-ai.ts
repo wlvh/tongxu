@@ -21,6 +21,15 @@ export type ImplementationAI=AIPreferenceSnapshot;
 export type SupplementRecoveryReference={nativeDirectory:string;proofSha256:string;inputSha256:string;
   sessionId:string;capture:InterruptedImplementationCapture;reportWaitMs:number};
 
+// A request for an owner decision ends the turn without granting coverage.
+export function supplementOwnerDecision(result:Row,initialTreeSha256:string){
+ return result.status==='owner_decision_required'&&result.report?.decision==='needs_owner'&&
+   result.H1===null&&Array.isArray(result.changed)&&!result.changed.length&&
+   typeof initialTreeSha256==='string'&&result.treeSha256===initialTreeSha256&&
+   ['tests','testsDirectory','projectValidationCallId','testCandidateBinding','coveringCandidate','candidate','validationFailed']
+     .every(field=>!Object.hasOwn(result,field));
+}
+
 export async function readImplementationNativeRuntime(directory:string,requested:string,request?:Row,plan?:Row,manifest?:Row){
  if(request&&plan&&manifest){
    const capture=await readExternalImplementation(request,plan,manifest,directory);
@@ -223,7 +232,7 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
  if(request.nativeExecution){
   const start=starts[0], launch=await read('launch.json'), effective=await read('native-project.json');
   if(resumes.length){
-   if(unsent||resumes.length!==1)throw new Error('implementation_native_execution_changed');
+   if(unsent&&!recovery||resumes.length!==1)throw new Error('implementation_native_execution_changed');
    const binding=await read('binding.json');
    const resumption=await read('implementation-resume.json');
    if(binding.nativeResumeReplyId!==resumes[0].id||

@@ -15,9 +15,10 @@ import {receiverGovernance,settleReceiverResources} from './receiver-authority.j
 import {parseAIPreferences,type AIPreferenceSnapshot} from './ai-settings.js';
 import {runKimiReceiver,readKimiReceiver} from './formal-kimi.js';
 import {checkFormalReception,type FormalDeliveryWorkCheck} from './formal-delivery.js';
-import {ExtraCliSession,readNativeAcpTurn} from './additional-cli.js';
-import {openNativeClaudeProject,readNativeClaudeProject} from './live-claude-project.js';
+import {ExtraCliSession} from './additional-cli.js';
+import {openNativeClaudeProject} from './live-claude-project.js';
 import {gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout} from './repair-workspace.js';
+import {nativeReceiverSchema,nativeReceiverWorkspace,judgment,verifyNativeReceiver} from './receiver-native.js';
 import {nativeProjectInput} from './repair-native.js';
 import type {FormalDeliveryReference} from './formal-review-store.js';
 
@@ -52,7 +53,7 @@ async function mutex<T>(directory: string, action: () => Promise<T>): Promise<T>
 export function parseReceiverPlan(bytes: Buffer): ReceiverPlan {
   const p = JSON.parse(bytes.toString()) as ReceiverPlan;
   const validPaths=(paths:unknown):paths is string[]=>Array.isArray(paths)&&paths.length>0&&paths.length<=40&&new Set(paths).size===paths.length&&!paths.some(x=>typeof x!=='string'||!x||x.startsWith('/')||/[\0\r\n:]/.test(x)||x.split('/').some((y:string)=>!y||y==='.'||y==='..'));
-  if (![1,2].includes(p.schemaVersion) || p.kind !== 'tongxu-queue-receiver' || !digest.test(p.item) || !['native_capture', 'fixture'].includes(p.executionKind) || !Number.isSafeInteger(p.timeoutMs) || p.timeoutMs < 1000 || p.timeoutMs > 900000 || !Array.isArray(p.sourcePaths) || (p.schemaVersion===1?!validPaths(p.sourcePaths)||p.memberSources!==undefined:p.sourcePaths.length!==0||!Array.isArray(p.memberSources)||p.memberSources.length<2||p.memberSources.length>8||p.memberSources.some((m,i)=>m.index!==i||!digest.test(m.manifestHash)||!validPaths(m.sourcePaths))||p.memberSources.reduce((n,m)=>n+m.sourcePaths.length,0)>64) || !Array.isArray(p.material) || p.material.length > 30) throw new Error('invalid_receiver_plan');
+  if (![1,2].includes(p.schemaVersion) || p.kind !== 'tongxu-queue-receiver' || !digest.test(p.item) || !['native_capture', 'fixture'].includes(p.executionKind) || !Number.isSafeInteger(p.timeoutMs) || p.timeoutMs < 1000 || p.timeoutMs > (p.nativeProject||p.executionKind==='native_capture'?2_147_483_647:900000) || !Array.isArray(p.sourcePaths) || (p.schemaVersion===1?!validPaths(p.sourcePaths)||p.memberSources!==undefined:p.sourcePaths.length!==0||!Array.isArray(p.memberSources)||p.memberSources.length<2||p.memberSources.length>8||p.memberSources.some((m,i)=>m.index!==i||!digest.test(m.manifestHash)||!validPaths(m.sourcePaths))||p.memberSources.reduce((n,m)=>n+m.sourcePaths.length,0)>64) || !Array.isArray(p.material) || p.material.length > 30) throw new Error('invalid_receiver_plan');
   for (const path of [p.store, p.objects, p.claudeExecutable]) if (typeof path !== 'string' || !isAbsolute(path) || resolve(path) !== path) throw new Error('invalid_receiver_path');
   const b = p.billing;
   if (b?.mode !== 'existing_subscription_only' || b.usageCreditsEnabled !== false || !digest.test(b.evidenceSha256) || !Number.isFinite(Date.parse(b.observedAt))) throw new Error('receiver_billing_boundary_missing');
@@ -140,21 +141,6 @@ async function prepare(p: ReceiverPlan, q: QueueStore, operation: string,deliver
   if (system.length > 128 * 1024) throw new Error('receiver_input_limit');
   return { input, system,promptAssembly, bindingHash, judgmentId, fingerprint: evidence.fingerprint };
 }
-function judgment(text: string, state: any): any {
-  // Some supported native responses wrap the single JSON result in a Markdown
-  // fence. Accept only a whole-output fence; never search prose for a result.
-  const trimmed = text.trim(), fence = /^```(?:json)?\r?\n([\s\S]*)\r?\n```$/.exec(trimmed);
-  let j: any; try { j = JSON.parse(fence ? fence[1]! : trimmed); } catch { throw new Error('receiver_invalid_json'); }
-  const r = state.receiver;
-  if (!j || typeof j !== 'object' || Array.isArray(j)) throw new Error('receiver_final_binding_or_judgment_invalid');
-  if (j.schemaVersion !== (r.subject?2:1) || (r.subject?j.reviewedSubjectSha256!==r.subjectSha256:j.reviewedSubjectSha256!==undefined) || j.operation !== state.operation || j.judgmentId !== r.judgmentId || j.bindingHash !== r.bindingHash || !['ACCEPT_WITHIN_SCOPE', 'RETURN_FOR_WORK', 'INSUFFICIENT_EVIDENCE'].includes(j.verdict) || typeof j.report !== 'string' || !j.report.trim() || j.report.length > 128000 || !Array.isArray(j.findings) || j.findings.length > 30 || j.findings.some((x: any) => !x || typeof x !== 'object' || Array.isArray(x) || ![0, 1, 2].includes(x.priority) || typeof x.description !== 'string' || !x.description.trim()) || j.verdict === 'ACCEPT_WITHIN_SCOPE' && j.findings.some((x: any) => x.priority < 2)) throw new Error('receiver_final_binding_or_judgment_invalid');
-  if(r.memberRefutationSha256?j.consumedMemberRefutation!==r.memberRefutationSha256:j.consumedMemberRefutation!==undefined)throw new Error('receiver_member_refutation_not_consumed');
-  if (r.prerequisite ? j.consumedPrerequisite !== r.prerequisite.receiptSha256 : j.consumedPrerequisite !== undefined) throw new Error('receiver_prerequisite_not_consumed');
-  if (r.integrationSha256 ? j.consumedIntegration !== r.integrationSha256 : j.consumedIntegration !== undefined) throw new Error('receiver_integration_not_consumed');
-  if(j.consumedFormalComposition!==r.formalCompositionSha256)throw new Error('receiver_formal_composition_not_consumed');
-  return { schemaVersion: j.schemaVersion,...(r.memberRefutationSha256?{consumedMemberRefutation:j.consumedMemberRefutation}:{}), ...(r.integrationSha256?{consumedIntegration:j.consumedIntegration}:{}),
-    ...(r.formalCompositionSha256?{consumedFormalComposition:j.consumedFormalComposition}:{}),...(r.subject?{reviewedSubjectSha256:j.reviewedSubjectSha256}:{}), ...(r.prerequisite ? { consumedPrerequisite: j.consumedPrerequisite } : {}), operation: j.operation, judgmentId: j.judgmentId, bindingHash: j.bindingHash, verdict: j.verdict, report: j.report, findings: j.findings.map((x: any) => ({ priority: x.priority, description: x.description })) };
-}
 async function ended(state: any): Promise<void> {
   const r = state.receiver, stage = join(r.directory, selection(parseReceiverPlan(state.plan)).tool);
   if (!r.controllerReturned && alive(r.controllerPid)) throw new Error('receiver_original_controller_active_or_unknown');
@@ -168,18 +154,6 @@ async function collectOriginals(stage: string,tool:'claude'|'kimi'='claude'): Pr
   if(tool==='kimi'){const profile='workspace/.kimi-code/agents/agent.md';if(await exists(join(stage,profile)))result[profile]=await file(join(stage,profile));}
   return result;
 }
-function nativeReceiverSchema(input:Record<string,any>){
-  const properties:Record<string,unknown>={};
-  for(const [name,value] of Object.entries(input.responseShape)){
-    properties[name]=name==='verdict'?{type:'string',enum:['ACCEPT_WITHIN_SCOPE','RETURN_FOR_WORK','INSUFFICIENT_EVIDENCE']}:
-      name==='report'?{type:'string'}:
-      name==='findings'?{type:'array',items:{type:'object',properties:{priority:{type:'integer',enum:[0,1,2]},description:{type:'string'}},
-        required:['priority','description'],additionalProperties:false}}:
-      {type:typeof value==='number'?'integer':'string',enum:[value]};
-  }
-  return {type:'object',properties,required:Object.keys(properties),additionalProperties:false};
-}
-function nativeReceiverWorkspace(stage:string){return resolve(stage,'..','native-worktree');}
 function testedReceiverHead(evidence:any,reviewedTree?:string){
   const stage=evidence.report?.stages?.at(-1),candidate=evidence.manifest.candidate;
   if(!stage||stage.inputHead!==candidate.H||stage.parent!==candidate.B||
@@ -221,6 +195,34 @@ async function runNativeReceiver(o:{plan:ReceiverPlan;stage:string;system:string
     }finally{await native.close();}
   }
 }
+// A CLI exit records only the leader. Its children can still write the checkout.
+// Use the same captured pid and checkout checks for both terminal paths.
+async function requireNativeEnd(stage:string,input:any,originals:Record<string,Buffer>,dispatched:boolean){
+  if(!dispatched&&!originals['launch.json']&&!originals['process.json']&&!originals['exit.json']&&!originals['stdin.ndjson']?.length)return;
+  const process=JSON.parse(originals['process.json']?.toString()??'{}');
+  if(process.status!=='spawn_attempted'||!ownedProcessGroupEnded(process.pid))
+    throw new Error('receiver_native_project_process_group_active_or_unknown');
+  await checkNativeReceiverWorkspace(stage,nativeReceiverHead(input));
+}
+
+/** Cold workbench read. A refusal conveys no verdict and never releases a claim. */
+export async function receiverRefusal(store:string,operation:string){
+  const {state,archived}=await QueueStore.observeReceiverRefusalState(store,operation),r=state.receiver;
+  if(!r||r.directory!==join(store,'receiver-'+operation)||(!archived&&r.phase!=='dispatch_registered'))return null;
+  const p=parseReceiverPlan(state.plan);
+  if(!p.nativeProject)return null;
+  const input=JSON.parse(state.input.toString());
+  let receipt=archived;
+  if(!receipt){
+    await ended(state);
+    const tool=selection(p).tool,stage=join(r.directory,tool),originals=await collectOriginals(stage,tool);
+    await requireNativeEnd(stage,input,originals,true);
+    receipt=verifyNativeReceiver(r,p,state.input,state.system,originals,'refusal');
+  }
+  const {finalText,...proof}=receipt;
+  return {...proof,reason:'native_model_refused',message:finalText,operation,candidateH:nativeReceiverHead(input).H,
+    bindingHash:r.bindingHash,automaticResend:false};
+}
 async function consume(q: QueueStore, operation: string) {
   const state = q.receiverState(operation), r = state.receiver,p=parseReceiverPlan(state.plan),chosen=selection(p),stage = join(r.directory, chosen.tool);
   const input=JSON.parse(state.input.toString()),workflow=r.formalReview??r.formalComposition;
@@ -236,19 +238,9 @@ async function consume(q: QueueStore, operation: string) {
   }else inspectRolePrompt(assembly,'receiver');if(assembly.system!==state.system.toString()||input.binding.promptAssemblySha256!==hash(state.promptAssembly))throw new Error('receiver_prompt_assembly_capture_mismatch');}
   let receipt:{finalText:string;inputSha256:string;systemPromptSha256:string},originals:Record<string,Buffer>;
   if(p.nativeProject){
-    const workspace=nativeReceiverWorkspace(stage);
-    if(r.phase==='dispatch_registered'){
-      const originalProcess=JSON.parse((await file(join(stage,'process.json'))).toString());
-      if(!ownedProcessGroupEnded(originalProcess.pid))throw new Error('receiver_native_project_process_group_active_or_unknown');
-      await checkNativeReceiverWorkspace(stage,nativeReceiverHead(input));
-    }
-    const checked=chosen.tool==='claude'?await readNativeClaudeProject({directory:stage,workspace,executable:chosen.executable,
-      choice:chosen.aiModel,resolvedModel:chosen.resolvedModel??null,schema:nativeReceiverSchema(input)}):
-      await readNativeAcpTurn(stage,workspace,'kimi',chosen.executable,chosen.aiModel!);
-    if(checked.input!==nativeProjectInput(state.system.toString(),state.input.toString()))
-      throw new Error('receiver_original_input_or_tool_policy_changed');
-    receipt={finalText:checked.final,inputSha256:hash(state.input),systemPromptSha256:hash(state.system)};
     originals=await collectOriginals(stage,chosen.tool);
+    if(r.phase==='dispatch_registered')await requireNativeEnd(stage,input,originals,true);
+    receipt=verifyNativeReceiver(r,p,state.input,state.system,originals);
   }else if(chosen.tool==='kimi'){
     const checked=await readKimiReceiver({directory:stage,executable:chosen.executable,aiModel:chosen.aiModel!,system:state.system.toString(),input:state.input.toString(),timeoutMs:p.timeoutMs,executionKind:p.executionKind});receipt=checked;originals=checked.originals;
   }else{
@@ -292,7 +284,10 @@ async function reconcile(q: QueueStore, operation: string, closeSource?: string)
     await ended(latest);
     if (closeSource) {
       if (!closeSource.trim() || closeSource.length > 2048) throw new Error('invalid_receiver_close_source');
-      const tool=selection(parseReceiverPlan(latest.plan)).tool;return q.finishReceiver(operation, r.bindingHash, null, await collectOriginals(join(r.directory,tool),tool), closeSource);
+      const p=parseReceiverPlan(latest.plan),tool=selection(p).tool,stage=join(r.directory,tool);
+      const originals=await collectOriginals(stage,tool);
+      if(p.nativeProject)await requireNativeEnd(stage,JSON.parse(latest.input.toString()),originals,latest.receiver.phase==='dispatch_registered');
+      return q.finishReceiver(operation,r.bindingHash,null,originals,closeSource);
     }
     try { return await consume(q, operation); }
     catch (e) { return { operation, status: 'receiver_unknown', newTaskSent: false, productionActionAllowed: false, reason: e instanceof Error ? e.message : 'receiver_original_unavailable', next: 'retain_original; reconcile_complete_capture_or_explicitly_close_ended' }; }
@@ -352,11 +347,14 @@ async function runFixedReception(bytes: Buffer,checkWork?:FormalDeliveryWorkChec
     q.enableMemberRefutationSourceChecks(p.item);
     const entry=q.requireReceiverEntry(p.item,bytes),governance=receiverGovernance(q,p);
     const checkDelivery=async()=>{
-      const delivery=await checkFormalReception(q,p.item,entry.packet,p.executionKind,p.objects,checkWork);
-      if(delivery&&('reference' in delivery||delivery.composition.kind==='actual-merge-review')&&
-         p.executionKind==='native_capture'&&!p.nativeProject)
-        throw new Error('receiver_native_project_binding_invalid');
-      return delivery;
+      // Reject a new unbound native plan before refreshing any remote evidence.
+      // Existing operations above the dispatch boundary replay their original bytes.
+      if(p.executionKind==='native_capture'&&!p.nativeProject){
+        if(q.formalReceptionReview(p.item,entry.packet,p.executionKind))
+          throw new Error('receiver_native_project_binding_invalid');
+        return null;
+      }
+      return checkFormalReception(q,p.item,entry.packet,p.executionKind,p.objects,checkWork);
     };
     let delivery=entry.original?null:await checkDelivery();
     if(entry.governed&&!entry.original){q.authority().enableGovernedReceiver();await governance.refresh(false);}

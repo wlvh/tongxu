@@ -2825,6 +2825,12 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal((await get(historical)).value.explanation.sessionId,output.sessionId);
      assert.equal((await get(c.work.route+'/shared-history/'+id+'/'+subject.H)).status,503);
      await advance('report bytes');
+     assert.equal((await group()).historicalFailures[0].H,failed.H);
+     const failureView=await get(a.route+'/shared-history/'+id+'/'+failed.H);
+     assert.equal(failureView.status,200);
+     assert.equal(failureView.value.validation.passed,false);
+     assert.equal(failureView.value.formalWork,null);
+     assert.equal(failureView.value.applicability,'changed');
      const recovered=(await ask('verify-shared-supplement',{requestId:id})).value;
      assert.equal(recovered.state,'tested',JSON.stringify(recovered));
      assert.equal((await group()).delivery.H,recovered.H);

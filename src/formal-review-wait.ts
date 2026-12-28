@@ -25,7 +25,9 @@ export function reviewProgress(events:readonly any[],source:ProgressSource,limit
            ['tool_call','tool_call_update'].includes(update?.sessionUpdate)&&update.toolCallId)last=now;
       }else if(p.threadId===source.threadId&&p.turnId===source.turnId&&
         (['item/started','item/completed'].includes(event.method)&&p.item?.id||
-          event.method?.startsWith('item/')&&event.method.endsWith('/delta')&&p.delta)){
+          event.method?.startsWith('item/')&&event.method.endsWith('/delta')&&p.delta||
+          event.method==='item/commandExecution/outputDelta'&&typeof p.itemId==='string'&&p.itemId&&
+          typeof p.delta==='string'&&p.delta.length)){
         last=now;
       }
     }

@@ -305,6 +305,7 @@ function canReviewEnvironment(original:SupplementPlanningSource,result:ReviewedV
     (id!==group.anchor||head===original.input.H1&&canonical(verification)===canonical(selected.verification)));
 }
 const reviewStatus=(result:ReviewedVersion)=>({state:'returned' as const,approved:result.review.approved,
+  initial:{openai:result.review.correctness.initial,moonshot:result.review.minimality.initial},
   openai:result.review.correctness.exchanged,moonshot:result.review.minimality.exchanged,executionKind:result.review.executionKind,
   ...(result.review.minimality.company?{impactCompany:result.review.minimality.company}:{}),
   reviewSha256:result.recordedDigest??reviewSha256(result),candidateH:result.material.head,canRevise:canRevise(result),

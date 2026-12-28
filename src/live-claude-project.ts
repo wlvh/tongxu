@@ -195,14 +195,21 @@ function nativeClaudeTurn(events:any[],sessionId:string,request:any,choice:AIMod
    permissionMode:init.permissionMode as string|undefined};
 }
 
-export async function readNativeClaudeProject(o:{directory:string;workspace:string;executable:string;choice?:AIModelChoice;resolvedModel:string|null;schema:unknown},
-    outcome:'reply'|'refusal'='reply'){
+type ClaudeProjectCapture={directory:string;workspace:string;executable:string;choice?:AIModelChoice;resolvedModel:string|null;schema:unknown};
+export async function readNativeClaudeProject(o:ClaudeProjectCapture,outcome:'reply'|'refusal'='reply'){
  await checkCapture(o.directory);
- const read=(name:string)=>regular(join(o.directory,name),implementationFileBytes(name,16*1024*1024));
- const json=async(name:string)=>JSON.parse((await read(name)).toString());
- const frames=async(name:string)=>(await read(name)).toString().trim().split('\n').map(line=>JSON.parse(line));
- const [wire,raw,identity,account,launch,exit,effective]=await Promise.all([frames('stdin.ndjson'),frames('stdout.ndjson'),
-   json('executable.json'),json('auth-route.json'),json('launch.json'),json('exit.json'),json('native-project.json')]);
+ const names=['stdin.ndjson','stdout.ndjson','executable.json','auth-route.json','launch.json','exit.json','native-project.json'];
+ const originals=Object.fromEntries(await Promise.all(names.map(async name=>[name,
+   await regular(join(o.directory,name),implementationFileBytes(name,16*1024*1024))] as const)));
+ return verifyNativeClaudeProject(o,name=>originals[name]!,outcome);
+}
+
+/** Apply the same protocol checks to a directory capture and to immutable queue blobs. */
+export function verifyNativeClaudeProject(o:ClaudeProjectCapture,read:(name:string)=>Buffer,outcome:'reply'|'refusal'='reply'){
+ const json=(name:string)=>JSON.parse(read(name).toString());
+ const frames=(name:string)=>read(name).toString().trim().split('\n').map(line=>JSON.parse(line));
+ const wire=frames('stdin.ndjson'),raw=frames('stdout.ndjson'),identity=json('executable.json'),
+   account=json('auth-route.json'),launch=json('launch.json'),exit=json('exit.json'),effective=json('native-project.json');
  const input=wire[1],sessionId=input?.session_id;
  verifyClaudeCommands(wire,raw,sessionId);
  if(wire.length<2||canonical(wire[0])!==canonical(initialization)||typeof sessionId!=='string'||typeof input.uuid!=='string'||

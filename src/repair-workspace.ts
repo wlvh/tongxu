@@ -383,7 +383,7 @@ export class RepairTools {
     await this.nativeSnapshot();
     // Capture the current files under the existing lease. The final reader
     // still requires an ended native process and an exact tree match.
-    return this.call({tool:'tongxu_run_tests',arguments:{},callId},beforeRegistration);
+    return this.runCall({tool:'tongxu_run_tests',arguments:{},callId},beforeRegistration,true);
   }
   private async nativeSnapshot() {
     if (!this.nativeGitFiles || this.grant.profile !== 'project-v1' || this.phase !== 'write') throw new Error('native_project_write_not_owned');
@@ -483,6 +483,9 @@ export class RepairTools {
     return join(parent,name);
   }
   async call(p: { tool: string; arguments: any; callId: string },beforeRegistration?:()=>void) {
+    return this.runCall(p,beforeRegistration,false);
+  }
+  private async runCall(p: { tool: string; arguments: any; callId: string },beforeRegistration:(()=>void)|undefined,nativeTest:boolean) {
     const current = await this.check();beforeRegistration?.();
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(p.callId)) throw new Error('invalid_tool_call_id');
     const calls = join(this.operation, 'calls'); await mkdir(calls, { recursive: true, mode: 0o700 });
@@ -491,7 +494,7 @@ export class RepairTools {
       const prior = JSON.parse((await regular(path,this.grant.projectFiles?4*1024*1024:undefined)).toString());
       if (JSON.stringify(prior.request) !== JSON.stringify(p) || !prior.response || prior.afterTreeSha256 !== treeHash(current)) throw new Error('duplicate_tool_call_not_reconciled'); return prior.response;
     }
-    if (++this.serial > 30) throw new Error('tool_call_budget_exceeded');
+    if (!nativeTest && ++this.serial > 30) throw new Error('tool_call_budget_exceeded');
     const writeSequence=this.grant.projectFiles?{writeSequence:this.serial}:{};
     const a = p.arguments;
     if (!a || typeof a !== 'object' || Array.isArray(a)) throw new Error('invalid_tool_arguments');

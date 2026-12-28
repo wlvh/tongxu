@@ -184,6 +184,7 @@ export class FormalReviewControls{
   const nativeReviewClosed=r?.status==='needs_evidence'&&(!!r.expiredDualCloseoutSha256||!!r.unsentPeerCloseoutSha256||
     ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_primary_response_format_invalid','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(s.captureGap?.reason));
   return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(formalPeerIsAgy(s.request)?{formalPeerCompany:'Google',formalPeerModel:s.request.aiSelections.verifier_impact.model}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
+   ...(r?.repairScope?{result:{repairScope:r.repairScope,testsPassed:r.fix?.tested?.passed}}:{}),
    ...(s.existingCredits?{existingCreditUse:'through-first-tested-fix'}:{}),
    ...(s.request.nativePrimaryWorkspace?{reviewExecution:s.request.nativePrimaryWorkspace.restriction??'inherit'}:{}),
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
@@ -1598,11 +1599,30 @@ export class FormalReviewControls{
    const s=await this.criteriaView(q,await this.currentView(q,q.formalReviews().state(operation),undefined,undefined,'recorded'));
    this.selectedReview(q.formalReviews(),id,s);
    const recorded:ReturnType<FormalReviews['stage']>[]=s.stages;
-   const stages=await Promise.all(s.stages.map((record:ReturnType<FormalReviews['stage']>,index:number)=>{
+   const stages=await Promise.all(s.stages.map(async (record:ReturnType<FormalReviews['stage']>,index:number)=>{
     const earlier=!record.returned?
       recorded.slice(0,index).filter(previous=>previous.stage.role===record.stage.role&&previous.returned&&
         previous.stage.key.split('/')[0]===record.stage.key.split('/')[0])
         .map(previous=>({stage:previous.stage,proof:previous.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]})):[];
+    if(record.stage.role==='fix'&&!record.returned&&record.dispatched&&s.fixContinuation?.key===record.stage.key){
+      const scope=recorded.find(row=>row.stage.key==='round-'+s.executionRound+'/repair-scope');
+      if(!scope?.returned)throw new Error('formal_resume_original_changed');
+      let segment=reviewSegment(scope,recorded),input=record.stage.inputSha256;
+      const {sessionId,threadId}=scope.returned.proof.native;
+      for(const link of s.fixContinuations){
+        if(link.operation!==operation||link.key!==record.stage.key||link.sessionId!==sessionId||
+           link.inputSha256!==record.stage.inputSha256||
+           (link.previousInputSha256??link.inputSha256)!==input)throw new Error('formal_resume_original_changed');
+        segment+=1+(link.writerRefusal?.length??0);
+        input=link.followupSha256;
+      }
+      const directory=reviewSegmentPath(join(s.request.directory,'round-'+s.executionRound+'-correctness-initial'),segment);
+      const refusal=await readCodexCyberRefusal(directory,{operation:s.request.directory,H:record.stage.candidate.H,
+        resumedFix:{threadId,sessionId}}).catch(()=>null);
+      if(refusal?.inputSha256===input)
+        return {key:record.stage.key,role:'fix',result:null,proof:null,refusal};
+      return {key:record.stage.key,role:'fix',result:null,proof:null};
+    }
     return this.stageReport(s.request,record,s.captureGap,s.canCheckAgyRefusal,earlier);
    }));
    return {...this.public(s,q),material:s.request.material,prompts:s.request.prompts,

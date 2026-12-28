@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,realpath,writeFile,readFile,readdir,rm,appendFile} from 'node:fs/promises';
+import {mkdtemp,realpath,writeFile,readFile,readdir,rm,appendFile,stat,link,unlink} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -88,7 +88,8 @@ emit({id:m.id,result});});
   return {...current,root,path,plan,logs,wait,waitForInput,launch,setOffline:(v:boolean)=>{offline=v;},offlineOnProjectRead:(number:number)=>{projectReadsUntilOffline=number;},offlineChecks:()=>offlineChecks,pauseNextProjectRead,setAccount:(v:number)=>{account=v;}};
 }
 const question=(text='当前项目有哪些待办？',parent:string|null=null,conversationId=randomUUID())=>({requestId:randomUUID(),conversationId,parent,question:text});
-for(const legacy of [false,true])test('an unsent shared receipt continues with the verified successor and keeps its original targets, legacy='+legacy,async t=>{
+for(const [legacy,limit] of [[false,null],[true,null],[false,'members'],[false,'bytes']] as const)
+test('an unsent shared receipt continues with the verified successor and keeps its original targets, legacy='+legacy+(limit?', full '+limit:''),async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-shared-continuation-')));
   const scope={account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/repo'}} as Parameters<ProjectChat['list']>[0];
   const target=(source:string)=>({source,requestId:randomUUID(),task:'task-'+source,operation:randomUUID()});
@@ -117,7 +118,7 @@ for(const legacy of [false,true])test('an unsent shared receipt continues with t
     }
   });
   t.after(async()=>{await chat.drain();await rm(root,{recursive:true,force:true});});
-  const text='Generate large reports in the background before download.';
+  const text=limit==='bytes'?'测'.repeat(8192):'Generate large reports in the background before download.';
   await chat.receiveSupplement(scope,{conversationId,requestId:originalId,targets:[a,oldB],text});
   const saved=chat.supplementGroup(scope,originalId)!;
   const saveLegacyIds=(group:typeof saved)=>{
@@ -153,6 +154,12 @@ for(const legacy of [false,true])test('an unsent shared receipt continues with t
   }
   await chat.reviewSupplementGroup(scope,originalId,anchor.id);
   const original=chat.supplementGroup(scope,originalId)!;
+  const additional=()=>chat.receiveSupplement(scope,{conversationId,requestId:randomUUID(),targets:[a,oldB],text});
+  if(limit){
+    // Leave no room for another independent copy of this same request.
+    for(let n=0;n<(limit==='members'?15:6);n++)await additional();
+    await assert.rejects(additional(),/project_supplement_history_limit/);
+  }
   replacement=true;
   const [first,repeated]=await Promise.all([chat.reviewSupplementGroup(scope,originalId,anchor.id),
     chat.reviewSupplementGroup(scope,originalId,anchor.id)]);
@@ -160,6 +167,11 @@ for(const legacy of [false,true])test('an unsent shared receipt continues with t
   const successor=Reflect.get(first,'continuedBy');
   assert.ok(successor&&successor!==originalId);
   assert.equal(checks,1);
+  if(limit){
+    assert.equal(Reflect.get(first,'newModelInputs'),0);
+    await assert.rejects(additional(),/project_supplement_history_limit/);
+    assert.deepEqual(await chat.reviewSupplementGroup(scope,originalId,anchor.id),first);
+  }
   assert.deepEqual(chat.supplementGroup(scope,originalId),original);
   const continued=chat.supplementGroup(scope,successor)!;
   assert.equal(continued.text,text);
@@ -921,4 +933,71 @@ test('history accepts the exact old generic schema but refuses coherently rehash
     }
     assert.deepEqual(await f.logs(), logs);
   }
+});
+
+test('a conversation database over 64 MiB can reopen and verify shared members without accepting extra links',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-large-chat-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const scope={account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/repo'}} as Parameters<ProjectChat['list']>[0];
+  const open=()=>ProjectChat.open({root,codexExecutable:process.execPath,disabledMcpServers:[],allowedInstructionSources:[],
+    timeoutMs:3000,billing:'existing_subscription_only',executionKind:'fixture'},async()=>assert.fail(),async()=>{},{
+    targets:async()=>({supplementTargets:[]}),registered:async()=>true,read:async()=>({ready:false}),
+    work:async()=>assert.fail(),cancel:async()=>assert.fail(),
+    group:{state:async()=>({state:'awaiting_requirements'}),review:async()=>assert.fail(),verify:async()=>assert.fail()}
+  });
+  const conversationId=randomUUID(),requestId=randomUUID();
+  const targets=['A','B'].map(source=>({source,requestId:randomUUID(),task:'task-'+source,operation:randomUUID()}));
+  const initial=await open();
+  const group=await (async()=>{
+    try{
+      await initial.receiveSupplement(scope,{conversationId,requestId,targets,text:'Preserve both original receipts.'});
+      return initial.supplementGroup(scope,requestId)!;
+    }finally{await initial.drain();}
+  })();
+  const path=join(root,'conversations.sqlite'),alias=join(root,'another-name'),db=new DatabaseSync(path);
+  try{
+    db.exec('CREATE TABLE fixture_history(content BLOB); INSERT INTO fixture_history VALUES(zeroblob(67108864)); PRAGMA wal_checkpoint(TRUNCATE);');
+  }finally{db.close();}
+  assert.ok((await stat(path)).size>64*1024*1024);
+  const reopened=await open();
+  try{
+    assert.deepEqual(reopened.supplementGroup(scope,requestId),group);
+    assert.deepEqual(ProjectChat.observeSharedSupplementMember(root,scope,group.members[0]!.id),group);
+    ProjectChat.sharedCombinationCheckpoint(root,scope,group)();
+    assert.throws(()=>ProjectChat.observeSharedSupplementMember(root,{...scope,account:{...scope.account,id:9}},group.members[0]!.id));
+  }finally{await reopened.drain();}
+  await link(path,alias);
+  try{
+    await assert.rejects(open,/invalid_repair_file/);
+    assert.throws(()=>ProjectChat.observeSharedSupplementMember(root,scope,group.members[0]!.id),/binding_changed/);
+  }finally{await unlink(alias);}
+});
+
+test('offline stop-work uses the selected project and the saved secretary request without a live GitHub read',async t=>{
+  const original=ProjectChat.open,stops:unknown[]=[];
+  t.mock.method(ProjectChat,'open',(...args:Parameters<typeof original>)=>{
+    args[4]={options:async()=>[],coordinate:async()=>assert.fail(),cancel:async()=>assert.fail(),read:async()=>null,
+      stop:async(scope,target,request)=>{stops.push([scope.account.id,scope.repository.id,target,request]);return {stopped:true};}};
+    return original(...args);
+  });
+  const f=await fixture(t),q=question('Stop this task'),originalId=randomUUID(),target={source:'fixture',issueNumber:23};
+  assert.equal((await f.get('/api/project-secretary')).status,200);
+  const db=new DatabaseSync(join(f.root,'chats','conversations.sqlite')),now=new Date().toISOString();
+  try{
+    db.prepare('INSERT INTO conversations VALUES(?,7,1,?,?,?,?)').run(q.conversationId,'R_1','fixture/project-1','Stop',now);
+    db.prepare("INSERT INTO messages(id,conversation,question,phase,created_at) VALUES(?,?,?,'completed',?)")
+      .run(q.requestId,q.conversationId,q.question,now);
+    db.prepare('INSERT INTO task_work_requests(id,target,original_request,coordinated) VALUES(?,?,?,1)')
+      .run(q.requestId,canonical(target),originalId);
+  }finally{db.close();}
+  f.setOffline(true);
+  const route='/api/project-secretary/stop-work',body={requestId:q.requestId};
+  assert.notEqual((await f.post(route,body,2)).status,200);
+  assert.notEqual((await f.post(route,{...body,target})).status,200);
+  assert.equal(stops.length,0);
+  const result=await f.post(route,body);
+  assert.equal(result.status,200);assert.equal(result.data.stopped,true);
+  assert.deepEqual(stops,[[7,1,target,{origin:{kind:'project_secretary_work_request',conversationId:q.conversationId,
+    requestId:q.requestId,text:q.question},original:{requestId:originalId,linked:false}}]]);
+  assert.equal(f.offlineChecks(),0);assert.deepEqual(await f.logs(),[]);
 });

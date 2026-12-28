@@ -4,6 +4,7 @@ import {join} from 'node:path';
 import {setup} from './receiver-fixture.js';
 import {runReception} from '../../src/receiver.js';
 import {hash} from '../../src/snapshot.js';
+import {nativeClaudeFixture} from './receiver-native-fixture.js';
 import {nativeReceptionFixture} from '../w7/native-reception-fixture.js';
 
 export async function publicationFixture(t: test.TestContext, mode = 'normal',receiverMode='complete',factory?:(t:test.TestContext)=>Promise<Awaited<ReturnType<typeof setup>>>,legacyReceiver=false) {
@@ -12,6 +13,7 @@ export async function publicationFixture(t: test.TestContext, mode = 'normal',re
   // request is possible; this declaration is not reported as a real capture.
   const secret = 'PRIVATE_REPORT_SENTINEL @someone /Users/private/token=fixture ```';
   await nativeReceptionFixture(f.plan.claudeExecutable,f.trace,{mode:receiverMode,report:secret,...(legacyReceiver?{version:'2.1.304' as const}:{})});
+  if(f.plan.nativeProject)await nativeClaudeFixture(f.plan);
   await writeFile(f.path, JSON.stringify({ ...f.plan, executionKind: 'native_capture' }));
   const result = await runReception(f.path), remotePath = join(f.root, 'fake-remote.json');
   const data = { mode, pr:result.candidate.pr, repository: 'fixture/reception', repositoryId: 71, actor: { id: 72, login: 'fixture-publisher' }, H: result.candidate.H, B: result.candidate.B, target: result.candidate.targetRef, comments: [], statuses: [], requests: [], posts: [], rejectionConsumed: false };

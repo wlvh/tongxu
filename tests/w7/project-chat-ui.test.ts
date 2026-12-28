@@ -432,3 +432,70 @@ test('historical complete work and supplement show their full reports without ac
   assert.equal(p.timers.size, 0);
   assert.equal(p.sends.length, 0);
 });
+
+test('a secretary work stop uses its own receipt while another action is submitting',async()=>{
+  const p=await page(),receipt={id:A,text:'A',target:{issueNumber:74},original:{phase:'active_or_unknown',controllerActive:true}};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,initialLoaded:true,conversationId:A,ready:true,submitting:true,workRequests:[receipt]})});renderProjectChat()`);
+  const button=p.nodes.get('project-chat-work')!.children[0]!.children.find(el=>el.textContent==='停止原实施后续动作')!;
+  assert.equal(p.sends.length,0);
+  const stopping=button.onclick();await button.onclick();
+  assert.equal(p.sends.length,1);
+  assert.equal(p.sends[0]!.path,'/api/project-secretary/stop-work');
+  assert.deepEqual(JSON.parse(p.sends[0]!.options.body),{requestId:A});
+  p.sends[0]!.resolve({ok:true,json:async()=>({})});await flush();
+  p.calls[0]!.resolve(list);await flush();p.calls[1]!.resolve({messages:[],workRequests:[receipt]});await stopping;
+  assert.equal(p.run('chatData().submitting'),true);
+  assert.equal(p.run('chatData().stoppingWorks.size'),0);
+});
+
+test('supplement review preserves each initial and exchanged finding under the correct company',async()=>{
+  const p=await page(),review=(id:string)=>({verdict:'NEEDS_EVIDENCE',report:'Original '+id,
+    findings:[{id,priority:1,description:'Description '+id,evidence:['Evidence '+id]}],
+    coverageGaps:['Gap '+id],ownerQuestions:['Question '+id]});
+  const planning={state:'returned',impactCompany:'Google',initial:{openai:review('A1'),moonshot:review('B1')},
+    openai:review('A2'),moonshot:review('B2')};
+  const value={id:B,text:'Original need',original:{planning}};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,initialLoaded:true,conversationId:A,ready:true,supplements:[value]})});renderProjectChat()`);
+  const details=p.nodes.get('project-chat-supplements')!.children[0]!.children.filter(el=>el.tag==='details');
+  const contents=(el:any):string=>el.textContent+' '+el.children.map(contents).join(' ');
+  assert.deepEqual(details.map(el=>el.children[0]!.textContent),['OpenAI 初审','Google 初审','OpenAI','Google'].map(s=>s+' · NEEDS_EVIDENCE'));
+  for(const [index,id] of ['A1','B1','A2','B2'].entries()){
+    const text=contents(details[index]!);
+    for(const expected of ['Original ','Description ','Evidence ','Gap ','Question '])assert.ok(text.includes(expected+id),text);
+    assert.match(text,/P1 · /);
+  }
+  assert.equal(p.sends.length,0);
+});
+
+test('interrupted joint preparation needs the recorded digest and a click before a second preparation',async()=>{
+  const p=await page(),digest='c'.repeat(64),group={id:A,decision:{requirement:'Joint goal',acceptance:['Shared check']},
+    validation:{state:'pending_or_unknown'},canVerify:false,historicalFailures:[{H:'h'.repeat(40),B:'b'.repeat(40),target:'main',workId:B}]};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,initialLoaded:true,conversationId:A,ready:true,sharedSupplements:[group]})});renderProjectChat()`);
+  const nodes=()=>p.nodes.get('project-chat-supplements')!.children[0]!.children;
+  const retry=()=>nodes().find(el=>el.textContent==='核对原准备并重新准备共同验证');
+  assert.equal(retry(),undefined);
+  assert.ok(nodes().some(el=>el.textContent==='验证失败 '+'h'.repeat(40)));
+  assert.ok(nodes().some(el=>el.textContent==='查看失败的共同验证 · main '+'b'.repeat(12)));
+  for(const [sha,state] of [[digest.slice(1),'pending_or_unknown'],[digest,'failed'],[digest,'pending_or_unknown']]){
+    p.run(`Object.assign(chatData().sharedSupplements[0],${JSON.stringify({interruptedPreparation:sha,validation:{state}})});renderProjectChat()`);
+    assert.equal(!!retry(),sha===digest&&state==='pending_or_unknown');
+  }
+  assert.equal(p.sends.length,0);
+  const action=retry()!.onclick();
+  assert.equal(p.sends[0]!.path,'/api/project-secretary/verify-shared-supplement');
+  assert.deepEqual(JSON.parse(p.sends[0]!.options.body),{requestId:A,reprepare:digest});
+  p.sends[0]!.resolve({ok:true,json:async()=>({})});await flush();
+  p.calls[0]!.resolve(list);await flush();p.calls[1]!.resolve({messages:[],sharedSupplements:[group]});await action;
+  assert.equal(p.sends.length,1);
+});
+
+test('a delivered or failed-validation supplement cannot be presented as cancellable unsent work',async()=>{
+  const p=await page(),supplements=[{id:A,text:'sent',original:{delivered:true}},
+    {id:B,text:'tested',original:{status:'validation_failed',reason:'validation_problem'}}];
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,initialLoaded:true,conversationId:A,ready:true,supplements})});renderProjectChat()`);
+  const rows=p.nodes.get('project-chat-supplements')!.children;
+  assert.equal(rows.length,2);
+  for(const row of rows)assert.equal(row.children.some(el=>el.textContent==='取消未发送补充'),false);
+  assert.ok(rows[1]!.children.some(el=>el.textContent.includes('补充已派发，登记验证失败，等待修正')));
+  assert.equal(p.sends.length,0);
+});

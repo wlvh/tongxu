@@ -2063,6 +2063,81 @@ test('legacy formal admission rejects compact material and cold readback refuses
  assert.deepEqual(cold.result.review,report);assert.equal((await f.calls()).length,0);
 });
 
+test('formal fix refusal reads the dispatched continuation after multiple resumes and unsent writer checks',async t=>{
+ const f=await formalFixture(t);
+ const {operation}=await f.controls.prepare(f.entry.id,'fix-refusal-replay');
+ const base=f.q.formalReviews().state(operation),{directory,candidate}=base.request;
+ const round=base.executionRound,prefix='round-'+round,key=prefix+'/fix',inputSha256=hash('original fix');
+ const sessionId='original-session',originalThread='original-thread';
+ const scope={stage:{key:prefix+'/repair-scope',role:'reviewer'},dispatched:true,
+   returned:{result:{},proof:{captureSegment:2,originals:{'source-continuation.json':{sha256:hash('scope')}},
+     native:{sessionId,threadId:originalThread,company:'OpenAI'}}}};
+ const fix={stage:{key,role:'fix',candidate,inputSha256},dispatched:true,returned:null};
+ const first={operation,key,sessionId,inputSha256,priorTurnId:'original-turn',followupSha256:hash('continued once')};
+ const last={...first,priorTurnId:'resumed-turn',previousInputSha256:first.followupSha256,
+   followupSha256:hash('continued twice'),writerRefusal:[hash('account read'),hash('second account read')]};
+ // Only substitute the selected queue state. Read the actual refusal, native
+ // wire and digests through report(), without starting a model or a fix.
+ const state={...base,stages:[scope,fix],fixContinuations:[first,last],fixContinuation:last};
+ t.mock.method(FormalReviews.prototype,'state',()=>state as unknown as typeof base);
+ const path=(n:number)=>join(directory,prefix+'-correctness-initial'+'-continued'.repeat(n));
+ const capture=async(n:number,input:string,message:string,threadId=originalThread,method='thread/resume')=>{
+   const dir=path(n),turnId='refused-'+n,provider={thread:{id:threadId,sessionId},modelProvider:'openai',model:'fixture'};
+   const error={codexErrorInfo:'cyberPolicy',message};
+   const frames=(rows:unknown[])=>rows.map(row=>canonical(row)+'\n').join('');
+   const streams={'stderr.txt':'','stdin.ndjson':frames([{method,id:1,params:{threadId}},
+     {method:'turn/start',id:2,params:{threadId,input:[{type:'text',text:input}]}}]),
+     'stdout.ndjson':frames([{id:1,result:provider},{id:2,result:{turn:{id:turnId}}},
+       {method:'turn/completed',params:{threadId,turn:{id:turnId,status:'failed',items:[],error}}}])};
+   const files=Object.fromEntries(Object.entries(streams).map(([name,data])=>[name,hash(data)]));
+   const binding={run:directory,candidate,sessionId,threadId,turnIds:[turnId],nativeResumeReplyId:1};
+   const originals={'capture-status.json':{status:'complete',failure:null,files},
+     'native-cyber-refusal.json':{candidate,threadId,turnId,error,inputSha256:hash(input),model:provider.model,
+       modelProvider:provider.modelProvider,observedAt:new Date().toISOString()},
+     'thread.json':provider,'binding.json':binding,'inputs.json':[{input}]};
+   await mkdir(dir,{recursive:true,mode:0o700});
+   for(const [name,raw] of Object.entries(streams))await writeFile(join(dir,name),raw);
+   for(const [name,value] of Object.entries(originals))await writeFile(join(dir,name),canonical(value));
+   return binding;
+ };
+ const read=async()=>{
+   const report=await f.controls.report(f.entry.id,operation);
+   assert.equal(report.newModelInputs,0);
+   const stage=report.fullStages.at(-1)!;
+   assert.equal(stage.key,key);assert.equal(stage.result,null);assert.equal(stage.proof,null);
+   return 'refusal' in stage?stage.refusal:undefined;
+ };
+ // Segment 2 held the initial repair, 3 the first continuation. Two
+ // metadata-only failures consumed 4 and 5. Only 6 received the last input.
+ await capture(3,'continued once','earlier refusal');
+ await capture(7,'continued twice','unconfirmed later directory');
+ assert.equal(await read(),undefined);
+ const binding=await capture(6,'continued twice','original second continuation refusal');
+ const refusal=await read();
+ assert.equal(refusal?.message,'original second continuation refusal');
+ assert.equal(refusal.inputSha256,last.followupSha256);
+ last.inputSha256=hash('unrelated repair');
+ await assert.rejects(read(),/formal_resume_original_changed/);
+ last.inputSha256=inputSha256;
+ last.previousInputSha256=hash('wrong predecessor');
+ await assert.rejects(read(),/formal_resume_original_changed/);
+ last.previousInputSha256=first.followupSha256;
+ last.followupSha256=hash('different input');
+ assert.equal(await read(),undefined);
+ last.followupSha256=hash('continued twice');
+ const file=join(path(6),'binding.json');
+ await writeFile(file,canonical({...binding,sessionId:'different'}));
+ assert.equal(await read(),undefined);
+ await writeFile(file,canonical(binding));
+ assert.deepEqual(await read(),refusal);
+ // Each alternate capture has internally matching wire hashes and session ID.
+ await capture(6,'continued twice','wrong thread','another-thread');
+ assert.equal(await read(),undefined);
+ await capture(6,'continued twice','new thread',originalThread,'thread/start');
+ assert.equal(await read(),undefined);
+ assert.equal((await f.calls()).length,0);
+});
+
 test('legacy formal inline material still completes on one direct reviewer report',async t=>{
  const f=await formalFixture(t);
  const {operation}=await f.controls.prepare(f.entry.id,'inline-legacy-review');
@@ -2074,8 +2149,10 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-for(const scenario of ['approval','native-approval','native-primary-approval','native-primary-unsent','native-agy','native-agy-refused','native-agy-invalid-initial','native-agy-exchange-timeout','native-agy-exchange-unsettled','blockers','early-gap','early-owner','second-work','native-second-work'] as const)test({
+for(const scenario of ['approval','native-approval','native-primary-approval','native-primary-unsent','unsent-refusal','unsent-preflight-format','native-agy','native-agy-refused','native-agy-invalid-initial','native-agy-exchange-timeout','native-agy-exchange-unsettled','blockers','early-gap','early-owner','second-work','native-second-work'] as const)test({
  approval:'Issue approval seals both original exchanges until the first-input check',
+ 'unsent-refusal':'Issue review reads a refusal from the original unsent peer on reconnect',
+ 'unsent-preflight-format':'Issue review binds a malformed peer after a proven unsent reconnect preflight',
  'native-primary-unsent':'Issue review preserves a large primary command and a proven unsent peer after an approval',
  'native-primary-approval':'Issue approval routes the first native reviewer command to the exact turn',
  'native-approval':'Issue approval reads both native reviews from separate exact checkouts',
@@ -2094,9 +2171,10 @@ for(const scenario of ['approval','native-approval','native-primary-approval','n
  const refused=scenario==='native-agy-refused',invalidInitial=scenario==='native-agy-invalid-initial';
  const toolReadbackMismatch=scenario==='native-agy-exchange-unsettled';
  const exchangeTimeout=scenario==='native-agy-exchange-timeout'||toolReadbackMismatch;
- const unsentPeer=scenario==='native-primary-unsent';
+ const reconnect=scenario==='unsent-refusal'||scenario==='unsent-preflight-format',badFormat=scenario==='unsent-preflight-format';
+ const unsentPeer=scenario==='native-primary-unsent'||reconnect;
  const google=unsentPeer||scenario==='native-agy'||refused||invalidInitial||exchangeTimeout;
- const primaryApproval=unsentPeer||scenario==='native-primary-approval';
+ const primaryApproval=unsentPeer&&!reconnect||scenario==='native-primary-approval';
  const useNative=google||primaryApproval||scenario==='native-approval'||scenario==='native-second-work',originalBlocker=scenario==='blockers'||secondWork;
  const {f,peer}=await dualPrograms(t,'pass');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
@@ -2137,6 +2215,29 @@ for(const scenario of ['approval','native-approval','native-primary-approval','n
    "waiting.chunk);emit({id:waiting.id,result:{stopReason:'refusal'}})")
    .replace('waiting={id:m.id,chunk:chunk(outputText)}','waiting={id:m.id,chunk:chunk('+JSON.stringify(refusalMessage)+')}');
  if(unsentPeer)impact=impact.replace('sessionCapabilities:{close:{}}','sessionCapabilities:{close:{},resume:{}}');
+ if(reconnect){
+   const path=f.n.config.codexExecutable;
+   await writeFile(path,(await readFile(path,'utf8')).replace("if(m.method==='thread/start'){",`
+     if(m.method==='thread/read'||m.method==='thread/resume'){
+       const original=JSON.parse(fs.readFileSync('../correctness/thread.json','utf8'));
+       thread={...original.thread,ephemeral:false,status:{type:'idle'},turns:[{id:'fixture-turn-1',status:'completed'}]};
+       turn=1;emit({id:m.id,result:{...original,thread}});return;
+     }
+     if(m.method==='thread/start'){`).replace("if(m.method==='account/rateLimits/read')result",`
+     if(${badFormat}&&m.method==='account/rateLimits/read'&&fs.existsSync('../correctness/turn-1-final.json')&&!fs.existsSync('../preflight')){
+       fs.writeFileSync('../preflight','failed');
+       emit({id:m.id,error:{code:-32603,message:'failed to fetch codex rate limits: error sending request for url (https://chatgpt.com/backend-api/wham/usage)'}});return;
+     }
+     if(m.method==='account/rateLimits/read')result`));
+   impact=impact.replace("if(m.method==='session/new')result=",`
+     if(m.method==='session/resume'){session=m.params.sessionId;m.method='session/new';}
+     if(m.method==='session/new')result=`).replace("if(turn===1){\n       waiting=",`
+     if(turn===1&&!input.includes('in valid JSON')){
+       emit(chunk(${badFormat?"'{invalid'":JSON.stringify(refusalMessage)}));
+       emit({id:m.id,result:{stopReason:'${badFormat?'end_turn':'refusal'}'}});return;
+     }
+     if(false){waiting=`);
+ }
  if(invalidInitial)impact=impact.replace('sessionCapabilities:{close:{}}','sessionCapabilities:{close:{},resume:{}}')
    .replace('waiting={id:m.id,chunk:chunk(outputText)}',
      'waiting={id:m.id,chunk:chunk('+JSON.stringify('{"verdict":"PASS","report":"Unescaped "quote" in a report"}')+')}');
@@ -2215,7 +2316,7 @@ for(const scenario of ['approval','native-approval','native-primary-approval','n
    useNative?{objects:f.entry.objects,...(related?{related}:{}),
      ...(scenario==='native-approval'?{reachableHistory:true as const}:{})}:undefined,
    google||primaryApproval?control=>{commandControl=control;}:undefined);
- if(google||primaryApproval){
+ if(!reconnect&&(google||primaryApproval)){
   await Promise.race([reviewing.then(()=>assert.fail('native command should wait for a decision')),
     waitFor(async()=>!!commandControl?.current())]);
   const command=commandControl!.current()!;
@@ -2231,6 +2332,34 @@ for(const scenario of ['approval','native-approval','native-primary-approval','n
    const original=await check();
    assert.equal(original?.reason,'project_issue_review_peer_initial_unsent',JSON.stringify(original));
    assert.equal(original.state,'ready_to_retry');
+   if(reconnect){
+     const resume=()=>runProjectIssueReview(directory,material,choice,executor,async()=>{},()=>{},()=>{},()=>{},undefined,
+       undefined,{objects:f.entry.objects,related},()=>{});
+     if(badFormat){
+       await assert.rejects(resume(),/executor_rpc_error/);
+       assert.equal((await check())?.reason,'project_issue_review_rate_limit_read_retry_available');
+     }
+     await assert.rejects(resume(),badFormat?SyntaxError:/native_model_refused/);
+     const after=await check();
+     if(badFormat)assert.equal(after?.reason,'project_issue_review_peer_format_recovery_available');
+     else{
+       assert.equal(after?.state,'refused');
+       assert.equal(after.refusal.message,refusalMessage);
+       await assert.rejects(resume(),/project_issue_review_original_unknown/);
+     }
+     assert.equal((await peer.calls()).length,1);
+     const file=join(directory,'original-session-peer-initial'+(badFormat?'-retry-2':''),'previous.json');
+     const previous=await readFile(file);
+     await writeFile(file,'{}');assert.equal((await check())?.state,'pending_or_unknown');
+     await writeFile(file,previous);assert.deepEqual(await check(),after);
+     if(badFormat){
+       await resume();
+       const final=await readProjectIssueReview(directory,material);
+       assert.equal(final?.state,'returned',JSON.stringify(final));
+       assert.equal(final.approved,true);
+     }
+     return;
+   }
    const raw=await readFile(join(directory,'correctness','stdout.ndjson'));
    const {reviewOutputBytes}=await import('../../src/implementation-capture.js');
    if(reviewOutputBytes>=18*1024*1024)assert.ok(raw.length>16*1024*1024);
@@ -2345,6 +2474,13 @@ for(const scenario of ['approval','native-approval','native-primary-approval','n
    try{
      const [recorded,live]=await Promise.all([readRecordedRequirementReview(directory,material),read()]);
      assert.deepEqual(recorded,current);
+     const details=Object.assign(Object.create(ProjectWork.prototype),{
+       issueReviewMaterial:()=>material,issueReviewPath:()=>directory,issueReviews:new Map(),
+       store:{issueProposalAssociation:()=>true},executor:async()=>({executionKind:current.executionKind})
+     });
+     const draft={issueReviewRequired:true,issue:material.issue};
+     assert.deepEqual(await details.issueReviewState({},draft,undefined,false,undefined,true),recorded);
+     assert.notEqual((await details.issueReviewState({},draft)).state,'returned');
      assert.notEqual(live?.state,'returned');
      assert.equal(approval,undefined);
      const path=join(directory,'minimality','exit.json'),exit=await readFile(path);
@@ -3478,7 +3614,12 @@ for(const scenario of ['pass','initial-dropped','page-dropped','initial-refuted'
 });
 for(const mode of ['missing-peer','late-peer','late-close','resume-live','replace-ended','replace-fix-wait'])test('dual controller '+mode+' verifies original capture and admission',async t=>{
  const {f,peer}=await dualPrograms(t,mode);
- if(mode==='replace-fix-wait')t.mock.method(QueueFormalRoundHost.prototype,'fixAvailable',async()=>({available:false,reason:'explicit_fixture_waiting_for_fix_authority'}));
+ const blankPair=join(f.root,'replacement-blank-review');
+ if(mode==='replace-fix-wait'){
+  const path=f.n.config.codexExecutable;
+  await writeFile(path,(await readFile(path,'utf8')).replace('problem=!refutation','problem=!fs.existsSync('+JSON.stringify(blankPair)+')&&!refutation'));
+  t.mock.method(QueueFormalRoundHost.prototype,'fixAvailable',async()=>({available:false,reason:'explicit_fixture_waiting_for_fix_authority'}));
+ }
  let unavailable=mode==='resume-live'||mode==='replace-ended',operation:string|undefined;
  const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{}};
  const read=async()=>{
@@ -3522,7 +3663,17 @@ for(const mode of ['missing-peer','late-peer','late-close','resume-live','replac
   assert.equal((await report()).detail.reason,'formal_original_reviewer_context_not_owned');
   assert.equal((await control.replaceEndedDual(id,op,1)).executionRound,2);
   assert.deepEqual((await report()).fullStages,original.fullStages);
-  assert.deepEqual(await f.calls(),sent);assert.deepEqual(await peer.calls(),peerSent);return;
+  assert.deepEqual(await f.calls(),sent);assert.deepEqual(await peer.calls(),peerSent);
+  await writeFile(blankPair,'');
+  await control.begin(id,op);await waitFor(async()=>!(await report()).controllerActive);
+  const replacement=await report(),current=replacement.fullStages.filter((r:any)=>r.key.startsWith('round-2/'));
+  await control.drain();
+  assert.equal(replacement.detail?.reason,'explicit_fixture_waiting_for_fix_authority',JSON.stringify(replacement.detail));
+  assert.equal(current.find((r:any)=>r.key.endsWith('correctness-exchange')).result.verdict,'PASS');
+  const fact=current.find((r:any)=>r.key.endsWith('fact-0')).result;
+  assert.deepEqual(fact.assessments.map((a:any)=>a.id),['correctness:F1','correctness:F2']);
+  assert.equal(replacement.holdsTarget,true);
+  return;
  }
  if(mode==='late-peer'){
   assert.equal(original.phase,'waiting');assert.equal(original.result,null);
@@ -3685,9 +3836,11 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','exchange-refused','fact-refused','page-active','large-refusal','gap-before-page','cold-initial','cold-initial-refused','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-primary-refusal','cold-peer-page-primary-invalid','cold-peer-page-peer-refusal','cold-peer-page-peer-invalid','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split','cold-verification-peer-writer-split','cold-verification-peer-writer-repeat-split','cold-verification-peer-writer-fix-gap-split','cold-verification-peer-writer-fix-gap-changed-split','cold-verification-peer-writer-fix-gap-repeat-split','cold-verification-peer-writer-fix-gap-repeat-changed-split','cold-verification-peer-writer-fix-gap-repeat-account-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','exchange-refused','fact-refused','fact-wrong-id','fact-old-wrong-id','page-active','large-refusal','gap-before-page','cold-initial','cold-initial-refused','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-primary-refusal','cold-peer-page-primary-invalid','cold-peer-page-peer-refusal','cold-peer-page-peer-invalid','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split','cold-verification-peer-writer-split','cold-verification-peer-writer-repeat-split','cold-verification-peer-writer-fix-gap-split','cold-verification-peer-writer-fix-gap-changed-split','cold-verification-peer-writer-fix-gap-repeat-split','cold-verification-peer-writer-fix-gap-repeat-changed-split','cold-verification-peer-writer-fix-gap-repeat-account-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
+ mode==='fact-old-wrong-id'?'formal primary old wrong ID uses its closed original without a new input':
+ mode==='fact-wrong-id'?'formal primary wrong verification ID closes the original operation without a new input':
  mode==='fact-refused'?'formal primary refusal at fact verification checks the peer exchange and releases the target':
  mode==='exchange-refused'?'formal primary refusal at exchange reads both original lanes and releases the target':
  mode==='large-refusal'?'Antigravity preserves a large refused capture on the paged round':
@@ -3716,7 +3869,17 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const unsent=mode==='unsent-peer'||unsentPrimary;
  const unsentReason=mode==='unsent-primary-usage'?'ordinary_usage_unavailable':'owner_original_source_unavailable';
  const primaryPermission=mode==='primary-permission'||mode==='page-refused';
- const deniedPage=mode==='page-refused'||mode==='page-active'||mode==='exchange-refused'||mode==='fact-refused';
+ const invalidBatch=mode==='fact-wrong-id'||mode==='fact-old-wrong-id';
+ if(mode==='fact-old-wrong-id'){
+   const turn=BoundedCodexSession.prototype.turn;
+   t.mock.method(BoundedCodexSession.prototype,'turn',async function(this:BoundedCodexSession,...args:Parameters<typeof turn>){
+     const [input,candidate,schema,budget,verify]=args;
+     const report=await turn.call(this,input,candidate,schema,budget);
+     verify?.(report);
+     return report;
+   });
+ }
+ const deniedPage=invalidBatch||mode==='page-refused'||mode==='page-active'||mode==='exchange-refused'||mode==='fact-refused';
  const split=!!mode?.endsWith('-split');
  const repeatedWriter=mode==='cold-verification-peer-writer-repeat-split';
  const interruptedFix=!!mode?.startsWith('cold-verification-peer-writer-fix-gap-');
@@ -4209,7 +4372,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        fs.writeFileSync(${file},JSON.stringify({...thread,status:{type:'notLoaded'},turns}));return;
      }if(mode==='host-unavailable'&&turn===1)`)
      .replace("rl.on('line',","rl.on('close',()=>process.exit(0));rl.on('line',");
-     if(deniedPage)code=code.replace('if(turn===3){',`if(${mode==='exchange-refused'?"context.phase==='initial-report-exchange'":mode==='fact-refused'?"context.batch":"turn===3"}){
+     if(invalidBatch)code=code.replace('if(turn===3){','if(false){').replace('assessments:context.batch.findings.map(f=>({id:f.id,',"assessments:context.batch.findings.map((f,i)=>({id:i?f.id:'correctness:wrong',");
+     else if(deniedPage)code=code.replace('if(turn===3){',`if(${mode==='exchange-refused'?"context.phase==='initial-report-exchange'":mode==='fact-refused'?"context.batch":"turn===3"}){
        const item={id:'read-project',type:'commandExecution',status:'inProgress',command:'git status'};
        emit({method:'item/started',params:{threadId:thread.id,turnId:current,item}});
        if(${mode!=='page-active'})emit({method:'item/completed',params:{threadId:thread.id,turnId:current,completedAtMs:Date.now(),
@@ -4217,7 +4381,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'failed',
          error:{codexErrorInfo:'cyberPolicy',message:'The original material refusal.'}}}});
        return;`);
-     if(mode==='fact-refused')code=code.replace(/problem=!refutation[^;]+;/,"problem=turn===1;");
+     if(invalidBatch||mode==='fact-refused')code=code.replace(/problem=!refutation[^;]+;/,"problem=turn===1;");
      if(mode==='large-refusal')code=code.replace('if(turn===3){','if(false){');
      if(slow){
        code=code.replace('if(turn===3){','if(false&&turn===3){').replace(/finishReview=r=>[^;]+;/,
@@ -5006,22 +5170,25 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    return;
  }
  if(deniedPage){
-   assert.equal(report.detail?.reason,'native_model_cyber_policy_refused');
-   assert.deepEqual(report.stages.map((s:any)=>s.returned),mode==='fact-refused'?[true,true,true,true,true,true,true,true,false]:mode==='exchange-refused'?[true,true,true,true,true,true,false]:[true,true,true,false]);
+   assert.equal(report.detail?.reason,invalidBatch?'formal_complete_batch_verification_required':'native_model_cyber_policy_refused');
+   assert.deepEqual(report.stages.map((s:any)=>s.returned),invalidBatch||mode==='fact-refused'?[true,true,true,true,true,true,true,true,false]:mode==='exchange-refused'?[true,true,true,true,true,true,false]:[true,true,true,false]);
    const before=[(await f.calls()).length,(await peer.calls()).length];
    const earlier=report.fullStages.slice(0,-1);
    await f.controls.drain();
    f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
      undefined,undefined,()=>snapshot);
    const cold=await f.controls.report(f.entry.id,prepared.operation);
-   assert.equal(cold.canCheckRefusedReview,true);
-   assert.equal(cold.fullStages.at(-1)?.refusal?.message,'The original material refusal.');
+   if(invalidBatch)assert.equal(cold.canCheckInterruptedReview,true);
+   else{
+     assert.equal(cold.canCheckRefusedReview,true);
+     assert.equal(cold.fullStages.at(-1)?.refusal?.message,'The original material refusal.');
+   }
    await f.controls.begin(f.entry.id,prepared.operation);
    const after=await ended(f,prepared.operation);
    assert.equal(after.holdsTarget,mode==='page-active',JSON.stringify(after.detail));
    if(mode!=='page-active'){
      assert.equal(after.phase,'needs_evidence');
-     assert.equal(after.result.reason,'native_model_cyber_policy_refused');
+     assert.equal(after.result.reason,invalidBatch?'formal_primary_response_format_invalid':'native_model_cyber_policy_refused');
      assert.equal(after.resourcesSettled,true);
    }
    assert.deepEqual(after.fullStages.slice(0,-1),earlier);

@@ -434,17 +434,26 @@ function acpPromptText(events:any[],sessionId:string,choice:AIModelChoice|undefi
 export async function readNativeAcpTurn(directory:string,workspace:string,tool:AdditionalProgram,executable:string,choice:AIModelChoice,
     outcome:'reply'|'refusal'='reply'){
   await checkCapture(directory);
-  const read=async(path:string)=>await regular(join(directory,path),implementationFileBytes(path,16*1024*1024));
-  const json=async(path:string)=>JSON.parse((await read(path)).toString());
+  const names=['stdin.ndjson','stdout.ndjson','launch.json','executable.json','profile.json','process.json','exit.json',
+    'session.json','selection.json','prompt-boundaries.ndjson'];
+  const read=(path:string)=>regular(join(directory,path),implementationFileBytes(path,16*1024*1024));
+  const originals=Object.fromEntries(await Promise.all(names.map(async name=>[name,await read(name)] as const)));
+  if(tool==='kimi'&&JSON.parse(originals['executable.json']!.toString()).capabilities?.source!=='explicit_fixture')
+    originals['profile-observed.json']=await read('profile-observed.json');
+  return verifyNativeAcpTurn(name=>originals[name]!,workspace,tool,executable,choice,outcome);
+}
+
+/** Verify one captured turn without consulting the current installation. */
+export function verifyNativeAcpTurn(read:(name:string)=>Buffer,workspace:string,tool:AdditionalProgram,executable:string,choice:AIModelChoice,
+    outcome:'reply'|'refusal'='reply'){
+  const json=(path:string)=>JSON.parse(read(path).toString());
   const frames=(bytes:Buffer)=>{
     const text=new TextDecoder('utf8',{fatal:true}).decode(bytes);
     if(!text.endsWith('\n'))throw Error('external_cli_incomplete_frame');
     return text.trim().split('\n').map(line=>JSON.parse(line));
   };
-  const [wire,raw,launch,identity,profile,process,exit,session,selection]=await Promise.all([
-    read('stdin.ndjson'),read('stdout.ndjson'),json('launch.json'),json('executable.json'),
-    json('profile.json'),json('process.json'),json('exit.json'),json('session.json'),json('selection.json')
-  ]);
+  const wire=read('stdin.ndjson'),raw=read('stdout.ndjson'),launch=json('launch.json'),identity=json('executable.json'),
+    profile=json('profile.json'),process=json('process.json'),exit=json('exit.json'),session=json('session.json'),selection=json('selection.json');
   const args=tool==='gemini'?['--acp']:['acp'];
   if(launch.command!==executable||launch.cwd!==workspace||canonical(launch.args)!==canonical(args)||
     !capturedExternalExecutable(identity.externalSelection,executable)||canonical(identity.externalSelection)!==canonical(launch.executableSelection)||
@@ -456,7 +465,7 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
   if(tool==='kimi'&&(identity.capabilities.source!=='explicit_fixture'&&!profile.allowedModelPrefixes.includes(choice.model)||profile.auth!=='subscription')||
      tool==='opencode'&&identity.capabilities.source!=='explicit_fixture'&&!profile.allowedModelPrefixes.some((prefix:string)=>choice.model.startsWith(prefix)))
     throw Error('external_cli_native_billing_route_unknown');
-  const allSent=frames(wire),sent=allSent.filter(r=>r.method),received=frames(raw),boundaries=frames(await read('prompt-boundaries.ndjson'));
+  const allSent=frames(wire),sent=allSent.filter(r=>r.method),received=frames(raw),boundaries=frames(read('prompt-boundaries.ndjson'));
   const approvals=agyPermissionTranscript(allSent,received,session.sessionId,workspace);
   if(approvals.unanswered.length||allSent.some((r,i)=>!r.method&&
      (i<allSent.findIndex(m=>m.method==='session/prompt')||allSent.slice(0,i).some(m=>m.method==='session/close'))))
@@ -500,7 +509,7 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
     acpOptions(response(r).result.configOptions,'thought_level')?.currentValue===choice.effort);
   if(!modelSet||!effortSet)throw Error('ai_selected_model_not_applied');
   if(tool==='kimi'&&identity.capabilities.source!=='explicit_fixture'){
-    const observed=await json('profile-observed.json');
+    const observed=json('profile-observed.json');
     if(observed.modelAlias!==choice.model||choice.effort!==null&&observed.thinkingEffort!==choice.effort)
       throw Error('ai_selected_model_not_applied');
   }
@@ -531,6 +540,7 @@ export async function probeAdditionalProgram(tool:AdditionalProgram,path:string,
     result.defaults={model,effort,source:'acp_session'};
     result.authentication=session.profile.auth;
     result.capabilities.nativeProject=true;
+    if(tool==='kimi')result.capabilities.receptionReports=true;
     result.available=true;result.reason=null;
   }catch(e){
     const reason=e instanceof Error?e.message:'external_cli_probe_unavailable';

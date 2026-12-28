@@ -404,6 +404,13 @@ ok 1 - shows ${behavior}
 # todo 0
 # duration_ms ${duration}
 `;
+  for(const argv of [['node','--test','check.test.js'],['node','-e',"require('node:test')('shows ready',()=>{})"]]){
+    const business=(ms:number)=>identity('✔ retries configured ('+ms+'ms)\n'+spec('3.25'),argv);
+    assert.notEqual(business(250),business(5000));
+  }
+  const nested=(ms:string)=>'▶ suite\n  '+spec(ms).replace('ℹ tests 1','✔ suite ('+ms+'ms)\nℹ tests 1').replace('ℹ suites 0','ℹ suites 1');
+  assert.equal(identity(nested('3.25')),identity(nested('7.5')));
+  assert.notEqual(identity('✔ log (1ms)\n'+nested('3.25')),identity('✔ log (2ms)\n'+nested('3.25')));
   for(const output of [spec,tap]){
     assert.equal(identity(output('3.25')),identity(output('7.5')));
     assert.notEqual(identity(output('3.25')),identity(output('7.5','failed')));

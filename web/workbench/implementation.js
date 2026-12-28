@@ -87,7 +87,7 @@ async function openImplementationReport(entry,request,expectedProject=implementa
   const reportPath='/api/implementation-report/'+encodeURIComponent(entry)+'/'+encodeURIComponent(request.id);
   try{const result=await api(reportPath);if(nonce!==reportNonce||project!==implementationKey())return;
     $('report-meta').textContent=(result.status==='completed'?'实现与注册测试完成；尚未正式审核、发布或本人验收。':'原执行结果：'+(result.status==='validation_failed'?'注册测试未通过':result.status==='no_change'?'核对完成，无需修改':result.status==='owner_decision_required'?'需要本人决定':result.status))+' 原提交 '+result.H0.slice(0,12)+(result.H1?' → 成果提交 '+result.H1.slice(0,12):'');
-    $('report-body').textContent=result.report?.report||(result.observationOnly?'尚无可核对的完整报告；以下是保留工作区的只读差异观察，不表示原执行已结束。':'本请求在发送前撤回，未产生模型报告。');
+    $('report-body').textContent=result.report?.report||result.hostReport||(result.observationOnly?'尚无可核对的完整报告；以下是保留工作区的只读差异观察，不表示原执行已结束。':'本请求在发送前撤回，未产生模型报告。');
     if(result.baselineFailure)$('report-body').textContent+='\n\n改动前的登记测试未通过。本次未修改文件，等待本人决定。';
     if(result.nativeRuntime){
       const runtime=result.nativeRuntime;
@@ -107,6 +107,8 @@ async function openImplementationReport(entry,request,expectedProject=implementa
       $('report-body').textContent=(result.refusal.message||'平台标记为拒绝，原响应没有文字。')+'\n\n原回合 '+result.refusal.turnId+' · 候选 '+result.refusal.candidateH;
     }
     if(result.diff){const label=result.validationFailed?'受测失败树差异':result.observationOnly?'保留工作区差异（只读观察）':'本次代码差异';$('report-body').textContent+='\n\n'+label+'\n'+result.diff;}
+    if(result.observationOnly&&result.retainedAdditions?.length)$('report-body').textContent+='\n\n尚未暂存的新增文件（含改名后的新路径）\n'+result.retainedAdditions.join('\n');
+    if(result.evidenceGap==='retained_workspace_unverified')$('report-body').textContent+='\n\n当前工作区无法核对，以上为原中断记录。';
     if(result.evidenceGap==='retained_additions_unverified')$('report-body').textContent+='\n\n新增文件证据待核。已显示可读取的 Git 差异。';
     const logs=[];
     if(result.tests){

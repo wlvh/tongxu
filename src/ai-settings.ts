@@ -37,15 +37,11 @@ function implementationProblem(provider:AIProvider){
 }
 export function modelsForAIRole(provider:AIProvider,role:AIRole){
   if(provider.tool==='agy'&&role!=='formal_peer')return [];
-  if(!provider.legacyModels||role==='implementer')return provider.models;
-  if(role!=='receiver')return provider.legacyModels;
-  // The selected receiver may be called through a stored legacy plan or a
-  // native checkout. Require a choice both consumers can use.
-  return provider.models.flatMap(model=>{
-    const legacy=provider.legacyModels!.find(row=>row.id===model.id);
-    if(!legacy||legacy.resolvedId&&model.resolvedId&&legacy.resolvedId!==model.resolvedId)return [];
-    return [{...model,efforts:model.efforts.filter(effort=>legacy.efforts.includes(effort))}];
-  });
+  // New native receptions use the catalog observed in the checkout. Stored
+  // plans retain their own selection and runClaude validates the legacy CLI.
+  if(!provider.legacyModels||role==='implementer'||role==='receiver'&&provider.capabilities?.nativeProject!==false)
+    return provider.models;
+  return provider.legacyModels;
 }
 const aiRoleUsage:Record<AIRole,{view:string;entry:string;interaction:string}>={
   secretary:{view:'secretary',entry:'右侧工作秘书：输入问题并发送',interaction:'读取所选项目的资料、Issues/PR、原接收及协作报告。普通聊天不启动开发；用户明确选定已审定工作时，只增加固定目标协调工具，实施者仍由原消费者核权限资源。旧任务秘书继续其已固定配置。'},

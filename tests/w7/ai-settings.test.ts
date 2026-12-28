@@ -37,7 +37,7 @@ import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
-import {ExtraCliSession,hasAdditionalRouteOverride,kimiOriginalProviderFailure,parseAcpPrompt,readNativeAcpTurn} from '../../src/additional-cli.js';
+import {probeAdditionalProgram,ExtraCliSession,hasAdditionalRouteOverride,kimiOriginalProviderFailure,parseAcpPrompt,readNativeAcpTurn} from '../../src/additional-cli.js';
 import {agyClosedPendingPrompt,agyClosedPromptTerminal,agyCommandPermission,agyPermissionTimedOut,verifyAgyPermissionReplies} from '../../src/agy-permissions.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
@@ -123,7 +123,12 @@ test('Claude model choices stay with the runtime that observed them',()=>{
   assert.deepEqual(modelsForAIRole(provider,'issue_owner').map(model=>model.id),['legacy-only','shared']);
   assert.throws(()=>requireModelChoice(modelsForAIRole(provider,'acceptance'),{model:'native-only',effort:null}),/ai_model_no_longer_available/);
   assert.deepEqual(modelsForAIRole(provider,'implementer').map(model=>model.id),['native-only','shared']);
-  assert.deepEqual(modelsForAIRole(provider,'receiver').map(model=>[model.id,model.efforts]),[['shared',['low']]]);
+  assert.deepEqual(modelsForAIRole(provider,'receiver').map(model=>[model.id,model.efforts]),
+    [['native-only',[]],['shared',['low','max']]]);
+  const disjoint={...provider,capabilities:{...provider.capabilities,nativeProject:true},legacyModels:provider.legacyModels!.slice(0,1)};
+  assert.deepEqual(modelsForAIRole(disjoint,'receiver'),provider.models);
+  assert.deepEqual(modelsForAIRole({...disjoint,capabilities:{...disjoint.capabilities,nativeProject:false}},'receiver'),disjoint.legacyModels);
+  assert.throws(()=>requireModelChoice(disjoint.legacyModels,{model:'native-only',effort:null}),/ai_model_no_longer_available/);
 });
 test('a cyber policy result requires the failed terminal of its original turn',()=>{
   const threadId='local-thread',turnId='local-turn',error={codexErrorInfo:'cyberPolicy',message:'The original provider refusal.'};
@@ -1085,6 +1090,18 @@ test('concurrent native review shutdown sends one session close',async t=>{
  await Promise.all([session.close(),session.close()]);
  const requests=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
  assert.equal(requests.filter(frame=>frame.method==='session/close').length,1);
+});
+test('Kimi native receiver discovery does not require the legacy message probe',async t=>{
+ const f=await additionalFixture(t,'kimi'),directory=join(f.root,'discovery');
+ t.mock.method(ExtraCliSession,'open',async(...args:Parameters<typeof ExtraCliSession.open>)=>{
+   if(!args[7]){await mkdir(directory);throw Error('legacy_unavailable');}
+   return {identity:{version:'fixture'},session:{},profile:{auth:'subscription'},models:async()=>[],close:async()=>{}};
+ });
+ const result=await probeAdditionalProgram('kimi',f.binary,directory);
+ assert.equal(result.capabilities.nativeProject,true);
+ assert.equal(result.capabilities.receptionReports,true);
+ assert.equal(result.capabilities.readonlyMessages,false);
+ assert.equal(result.capabilities.impactReports,false);
 });
 test('native ACP profiles check only the settings that can select their billing route',()=>{
  const openai={OPENAI_API_KEY:'explicit-test-placeholder'};

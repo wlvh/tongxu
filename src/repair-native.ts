@@ -115,7 +115,8 @@ export function codexCyberPolicyRefusal(terminal: any, events: readonly any[]) {
   return error?{threadId,turnId:turn.id,error}:null;
 }
 
-export async function readCodexCyberRefusal(directory:string,expected:{operation:string;H:string;subscription?:true}){
+export async function readCodexCyberRefusal(directory:string,expected:{operation:string;H:string;subscription?:true;
+  resumedFix?:{threadId:string;sessionId:string}}){
   await checkCapture(directory);
   const json=async(name:string)=>JSON.parse((await regular(join(directory,name),nativeCaptureFileLimit)).toString());
   const record=await json('native-cyber-refusal.json'),binding=await json('binding.json'),provider=await json('thread.json');
@@ -137,6 +138,13 @@ export async function readCodexCyberRefusal(directory:string,expected:{operation
     canonical(threadResponses[0].result)!==canonical(provider)||
     provider.modelProvider!==record.modelProvider||provider.model!==record.model||
     !Number.isFinite(Date.parse(record.observedAt)))throw new Error('native_refusal_original_changed');
+  if(expected.resumedFix){
+    const {threadId,sessionId}=expected.resumedFix,resume=threadRequests[0];
+    if(!threadId||!sessionId||binding.threadId!==threadId||binding.sessionId!==sessionId||
+       provider.thread.sessionId!==sessionId||resume.method!=='thread/resume'||resume.params?.threadId!==threadId||
+       !Number.isSafeInteger(binding.nativeResumeReplyId)||resume.id!==binding.nativeResumeReplyId||
+       sent.indexOf(resume)>=sent.indexOf(request))throw new Error('native_refusal_original_changed');
+  }
   if(expected.subscription){
     const originalReply=(method:string)=>{
       const requests=sent.filter(frame=>frame.method===method);
@@ -645,9 +653,9 @@ export class BoundedCodexSession {
       save(join(o.directory, 'binding.json'), this.binding); save(join(o.directory, 'reconciled-tools.json'), this.pairs);
     } catch (e) { await this.close(); throw e; }
   }
-  async turn(input: string, candidate: Candidate, schema: unknown, captureBudget?:CaptureBudget) {
+  async turn(input: string, candidate: Candidate, schema: unknown, captureBudget?:CaptureBudget,validateTurn?:(report:unknown)=>unknown) {
     if(this.turnRunning||this.activeTurn||this.pendingTurn)throw new Error('native_turn_already_active');this.turnRunning=true;
-    try { return await this.runTurn(input, candidate, schema, captureBudget); }
+    try { return await this.runTurn(input, candidate, schema, captureBudget,validateTurn); }
     catch (error) {
       if(error instanceof FormalCaptureBudgetExceeded)throw error;
       const reason = error instanceof Error ? error.message : String(error);
@@ -672,7 +680,7 @@ export class BoundedCodexSession {
     return workPreparationVersion(this.o.system,original,H)===5||original.nativeProjectScope===true;
   }
 
-  private async runTurn(input: string, candidate: Candidate, schema: unknown, captureBudget?:CaptureBudget) {
+  private async runTurn(input: string, candidate: Candidate, schema: unknown, captureBudget?:CaptureBudget,validateTurn?:(report:unknown)=>unknown) {
     if(this.o.nativeProject?.deliveryExplanation&&!isDeepStrictEqual(schema,deliveryExplanationOutputSchema(candidate.H)))
       throw new Error('native_delivery_explanation_output_required');
     if (this.o.nativeProject) input = nativeProjectInput(this.o.system,input,this.o.nativeProject.rolePolicySource);
@@ -798,6 +806,7 @@ export class BoundedCodexSession {
     if(this.o.control?parsed.gaps.length||parsed.waiting.length||!selected?.started||selected.terminal!=='completed'||!selected.final||parsed.turns.some(t=>t.terminal===null):parsed.status!=='final_observed')throw new Error('controlled_result_not_final:' + parsed.gaps.join(','));
     const final = selected!.final!, report = JSON.parse(final.text);
     validateNativeReport(report, candidate, schema,sourcedPreparation);
+    validateTurn?.(report);
     save(join(this.o.directory, `turn-${index}-final.json`), { turnId: currentTurn, subjectCandidate: candidate, final, report }); return report;
   }
   async close() {

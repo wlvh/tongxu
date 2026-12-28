@@ -54,9 +54,37 @@ const eagerSuccessor=(entry,request)=>entry.requests.find(n=>!n.candidateMateria
 const verifierCloseout=(entry,request,explicit=false)=>entry.requests.some(n=>n.candidateMaterialOnly&&n.previousOperation===request.operation&&(n.phase==='closed_unstarted'?(!explicit||!n.candidateMaterialChanged):n.candidateCancelling));
 const formalProject=()=>gh.account&&gh.selected?gh.account.id+':'+gh.selected.id:'local';
 function formalData(){const id=formalProject();if(!formalProjects.has(id))formalProjects.set(id,{loaded:false,loading:false,pending:false,entries:[],error:null});return formalProjects.get(id);}
-async function loadFormalReviews(){const project=formalProject(),data=formalData();if(data.loading)return;data.loading=true;try{const value=await api('/api/formal-review');if(project===formalProject())Object.assign(data,value,{loaded:true,error:null});}catch(error){data.loaded=true;data.error=formalReason(error.message);}finally{data.loading=false;if(project===formalProject())render();}if(project===formalProject()&&data.entries.some(e=>e.requests.some(r=>r.controllerActive||r.phase==='awaiting_publication'&&!r.stopped&&!r.automaticContinuation?.exhausted&&!eagerSuccessor(e,r)&&!verifierCloseout(e,r))))setTimeout(()=>{if(project===formalProject())void loadFormalReviews();},1500);}
+async function loadFormalReviews(afterAction=false){
+  const project=formalProject(),data=formalData();
+  if(data.loading){
+    if(afterAction===true)data.reloadRequested=true;
+    return data.refresh;
+  }
+  data.loading=true;
+  data.refresh=(async()=>{
+    try{
+      do{
+        data.reloadRequested=false;
+        try{
+          const value=await api('/api/formal-review');
+          if(project===formalProject()&&!data.reloadRequested)Object.assign(data,value,{loaded:true,error:null});
+        }catch(error){
+          if(!data.reloadRequested){data.loaded=true;data.error=formalReason(error.message);}
+        }
+      }while(data.reloadRequested&&project===formalProject());
+    }finally{data.loading=false;if(project===formalProject())render();}
+    if(project===formalProject()&&data.entries.some(e=>e.requests.some(r=>r.controllerActive||
+        r.phase==='awaiting_publication'&&!r.stopped&&!r.automaticContinuation?.exhausted&&!eagerSuccessor(e,r)&&!verifierCloseout(e,r))))
+      setTimeout(()=>{if(project===formalProject())void loadFormalReviews();},1500);
+  })();
+  return data.refresh;
+}
 async function formalAction(entry,action,body){const result=await workspaceFetch('/api/formal-review/'+encodeURIComponent(entry)+'/'+action,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'}),value=await result.json();if(!result.ok)throw new Error(value.error||'formal_review_unavailable');return value;}
-async function formalWork(entry,action,operation,expectedProject=formalProject(),options){if(expectedProject!==formalProject())return;const project=formalProject(),data=formalData();if(data.pending)return;data.pending=true;data.error=null;render();let failure=null;try{if(action==='prepare'){const s=await formalAction(entry,'prepare',{requestId:crypto.randomUUID(),...(options?{expectedCandidate:options.candidate,projectWorkId:options.projectWorkId}:{})});if(project!==formalProject())return;await formalAction(entry,'start',{operation:s.operation});}else await formalAction(entry,action,action==='check'?{}:action==='replace-ended'?{operation,round:options}:action==='command-decision'?{operation,...options}:{operation});}catch(error){failure=formalReason(error.message);}finally{data.pending=false;if(project===formalProject()){await loadFormalReviews();if(project===formalProject()&&failure){data.error=failure;render();}}}}
+async function formalWork(entry,action,operation,expectedProject=formalProject(),options){if(expectedProject!==formalProject())return;const project=formalProject(),data=formalData();const stopping=action==='stop';
+  const stops=data.stops??=new Set();
+  if(stopping?stops.has(operation):data.pending)return;
+  if(stopping)stops.add(operation);else data.pending=true;
+  data.error=null;render();let failure=null;try{if(action==='prepare'){const s=await formalAction(entry,'prepare',{requestId:crypto.randomUUID(),...(options?{expectedCandidate:options.candidate,projectWorkId:options.projectWorkId}:{})});if(project!==formalProject())return;await formalAction(entry,'start',{operation:s.operation});}else await formalAction(entry,action,action==='check'?{}:action==='replace-ended'?{operation,round:options}:action==='command-decision'?{operation,...options}:{operation});}catch(error){failure=formalReason(error.message);}finally{if(stopping)stops.delete(operation);else data.pending=false;if(project===formalProject()){await loadFormalReviews(true);if(project===formalProject()&&failure){data.error=failure;render();}}}}
 function formalStageText(stage,showQuestions){
   const raw=stage.result,report=raw?.report&&typeof raw.report==='object'?raw.report:raw;
   if(stage.rejectedPrimaryReport)return ['OpenAI · '+stage.key,formalReason('formal_primary_response_format_invalid'),stage.rejectedPrimaryReport].join('\n');
@@ -64,6 +92,7 @@ function formalStageText(stage,showQuestions){
   if(stage.refusal)return [stage.role+' · '+stage.key,formalReason(stage.refusal.reason),
     stage.refusal.provider+' · '+stage.refusal.model,stage.refusal.message].join('\n');
   const text=[(stage.proof?.native?.role==='formal_peer'?'OpenAI 第二席 · 临时应急 · 同公司不同提示':stage.proof?.native?.company||stage.role)+' · '+stage.key,
+    report?.items?.map(item=>[item.id+' · '+(item.independent?'可独立修复':'暂缓'),item.basis,...item.evidence].join('\n')).join('\n\n')||
     report?.report||raw?.finalText||'尚无可核对的完整结果'];
   if(report?.findings?.length)text.push(report.findings.map(f=>'P'+f.priority+' · '+f.id+'\n'+f.description+'\n'+f.evidence.join('\n')).join('\n\n'));
   if(report?.coverageGaps?.length)text.push('待补证据\n'+report.coverageGaps.join('\n'));
@@ -151,7 +180,10 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
     for(const stage of r.stages??[]){
       const phase=stage.key.split('/').at(-1),number=phase.match(/^(fact|impact)-(\d)$/);
       const name=labels[phase]||(number?(number[1]==='fact'?'OpenAI':peer)+' 核实第 '+number[2]+' 轮':phase);
-      list.append(el('li',name+' · '+(stage.returned?'原报告已记录':stage.dispatched?'已派发，等待完整结果':'等待派发')));
+      const ended=r.holdsTarget===false&&!r.controllerActive||r.executionRound&&stage.key.split('/')[0]!=='round-'+r.executionRound;
+      const status=stage.returned?'原报告已记录':ended?(stage.dispatched?'本轮已结束，未取得完整报告':'本轮已结束，未派发'):
+        stage.dispatched?'已派发，等待完整结果':'等待派发';
+      list.append(el('li',name+' · '+status));
     }
     if(list.children.length)row.firstChild.append(list);
   }
@@ -165,10 +197,10 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
     repair.onclick=()=>formalWork(owner.id,'repair-confirmed',r.operation,project);
     actions.append(repair,el('p','仅处理两席一致确认，而且不依赖缺失证据的问题。未解决的事项继续阻止通过、接收和发布。','small'));
   }
-  if(r.result?.repairScope)actions.append(el('p','本轮只作本地修复。已选 '+r.result.repairScope.selected.length+' 项，仍保留 '+r.result.repairScope.withheld.length+' 项待核。接收和发布仍暂停。','small'));
+  if(r.result?.repairScope)actions.append(el('p','本轮只作本地修复。已选 '+r.result.repairScope.selected.length+' 项，仍保留 '+r.result.repairScope.withheld.length+' 项待核。'+(r.result.testsPassed===true?'登记测试通过。':r.result.testsPassed===false?'登记测试失败。':'')+'接收和发布仍暂停。','small'));
   if(!r.controllerActive&&r.canResumePreparedTest){
     const run=el('button','核对原修复并继续尚未启动的登记测试','outline');
     run.disabled=data.pending;run.onclick=()=>formalWork(owner.id,'resume-prepared-test',r.operation,project);
     actions.append(run);
   }
-  if(!r.controllerActive&&!r.canResumePreparedTest&&(r.canCloseEndedFix||r.canCloseExpiredDual||r.canCloseUnsentPeer||r.canCloseSourceInterruptedReview||r.canCheckInterruptedReview||r.canCheckRefusedReview||open(r)&&r.phase!=='awaiting_publication'&&!['native_model_cyber_policy_refused','native_model_refused'].includes(r.detail?.reason))){const resume=el('button',r.canResumeInterruptedFix?'核对原修改并继续同一修复':r.canResumeReviewPage?(r.stages?.at(-1)?.key?.endsWith('/repair-scope')?'核对原线程占用并继续修复范围判断':r.stages?.at(-1)?.key?.includes('/impact-material-')?'核对许可终态并继续第二席补读':['fresh_provider_owner_observation_required','fresh_exact_owner_source_required'].includes(r.detail?.reason)?(r.stages?.length===1?'重新核对委托并继续原初审':'重新核对委托并继续原审核意见核实'):r.detail?.reason==='executor_output_limit'?'核对原会话并继续中断的意见交换':r.detail?.reason==='executor_wait_timeout'?'核对委托和原会话，继续本次未完成的审核':r.detail?.reason==='formal_controller_closing'?'核对原回合并继续中断的补读':'核对两席原会话并继续未发的补读'):r.canCloseEndedFix?'核对并结清原修复占用':r.canCloseExpiredDual?'核对并结清到期审核':r.canCloseUnsentPeer?'核对第二席未派发并结清':r.canCloseSourceInterruptedReview?'核对来源中断并结清':r.canCheckInterruptedReview?'核对原审查中断并结清':r.canCheckRefusedReview?'核对原审查拒绝并结清':'核对并继续原执行','outline');resume.disabled=data.pending;resume.onclick=()=>formalWork(owner.id,'start',r.operation,project);actions.append(resume);}if(!successor&&open(r)){const stop=el('button','停止后续动作','outline');stop.onclick=()=>formalWork(owner.id,'stop',r.operation,project);actions.append(stop);}if(r.phase==='awaiting_publication'&&!r.stopped&&!successor&&!verifierClosed){if(r.automaticContinuation?.exhausted)row.append(el('p','自动核对已达 '+r.automaticContinuation.limit+' 次，可点击下方按钮手动核对已发布的新候选。','small'));const check=el('button','核对已发布的新候选','outline');check.disabled=data.pending;check.onclick=()=>formalWork(owner.id,'check',undefined,project);actions.append(check);}row.append(actions);panel.append(row);}}const refresh=el('button','刷新正式审核记录','outline');refresh.disabled=data.loading;refresh.onclick=loadFormalReviews;panel.append(refresh);return panel;}
+  if(!r.controllerActive&&!r.canResumePreparedTest&&(r.canCloseEndedFix||r.canCloseExpiredDual||r.canCloseUnsentPeer||r.canCloseSourceInterruptedReview||r.canCheckInterruptedReview||r.canCheckRefusedReview||open(r)&&r.phase!=='awaiting_publication'&&!['native_model_cyber_policy_refused','native_model_refused'].includes(r.detail?.reason))){const resume=el('button',r.canResumeInterruptedFix?'核对原修改并继续同一修复':r.canResumeReviewPage?(r.stages?.at(-1)?.key?.endsWith('/repair-scope')?'核对原线程占用并继续修复范围判断':r.stages?.at(-1)?.key?.includes('/impact-material-')?'核对许可终态并继续第二席补读':['fresh_provider_owner_observation_required','fresh_exact_owner_source_required'].includes(r.detail?.reason)?(r.stages?.length===1?'重新核对委托并继续原初审':'重新核对委托并继续原审核意见核实'):r.detail?.reason==='executor_output_limit'?'核对原会话并继续中断的意见交换':r.detail?.reason==='executor_wait_timeout'?'核对委托和原会话，继续本次未完成的审核':r.detail?.reason==='formal_controller_closing'?'核对原回合并继续中断的补读':'核对两席原会话并继续未发的补读'):r.canCloseEndedFix?'核对并结清原修复占用':r.canCloseExpiredDual?'核对并结清到期审核':r.canCloseUnsentPeer?'核对第二席未派发并结清':r.canCloseSourceInterruptedReview?'核对来源中断并结清':r.canCheckInterruptedReview?'核对原审查中断并结清':r.canCheckRefusedReview?'核对原审查拒绝并结清':'核对并继续原执行','outline');resume.disabled=data.pending;resume.onclick=()=>formalWork(owner.id,'start',r.operation,project);actions.append(resume);}if(!successor&&open(r)){const stop=el('button','停止后续动作','outline');stop.disabled=!!data.stops?.has(r.operation);stop.onclick=()=>formalWork(owner.id,'stop',r.operation,project);actions.append(stop);}if(r.phase==='awaiting_publication'&&!r.stopped&&!successor&&!verifierClosed){if(r.automaticContinuation?.exhausted)row.append(el('p','自动核对已达 '+r.automaticContinuation.limit+' 次，可点击下方按钮手动核对已发布的新候选。','small'));const check=el('button','核对已发布的新候选','outline');check.disabled=data.pending;check.onclick=()=>formalWork(owner.id,'check',undefined,project);actions.append(check);}row.append(actions);panel.append(row);}}const refresh=el('button','刷新正式审核记录','outline');refresh.disabled=data.loading;refresh.onclick=loadFormalReviews;panel.append(refresh);return panel;}

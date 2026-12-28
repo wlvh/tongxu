@@ -118,7 +118,9 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     }
    }
   }
-  const refreshOwner=async()=>{({assertCurrent}=await checkLive());const a=q.authority(),{profile}=a.configuration();observations=[];for(const ref of a.sourceRequests(entry.authorization.test))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,'owner-'+randomUUID())));};
+  // The child inherits the parent's resolved delegation, including any renewal.
+  const testAuthorization=previous.request.authorization.test;
+  const refreshOwner=async()=>{({assertCurrent}=await checkLive());const a=q.authority(),{profile}=a.configuration();observations=[];for(const ref of a.sourceRequests(testAuthorization))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,'owner-'+randomUUID())));};
   const admit=async()=>{
    await refreshOwner();if(!operation){
     const packet=await readPacket(snapshot,output,contextPath);assertCurrent();
@@ -143,8 +145,8 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
    }
    const source=records.currentSource(records.state(operation!).item),adoption=q.authority().forScope(source.context.scope.id,{item:source.item,target:c.target}).currentAdoption;if(adoption!==previous.request.material.adoptedScope.adoption)throw new Error('formal_next_adopted_scope_changed');const scopeBody=(q.authority().inspectRecordedDecision(adoption).proposal as Row).body,intent='fc-'+hash(operation!).slice(0,48),action={schemaVersion:1 as const,scopeId:context.scope.id,scopeVersion:context.scope.version,scopeBodySha256:hash(canonical(scopeBody)),repository:c.repository,target:c.target,action:'test' as const,item:source.item,candidate:{H:c.H,B:c.B,subjectSha256:null},paths:previous.request.project.projectFiles?[]:entry.repair.materialPaths,...(previous.request.project.projectFiles?{projectFiles:true as const}:{}),resourceRefs:entry.budgets.filter(b=>b.phase==='candidate').map(b=>b.resourceRef),payloadSha256:hash(planBytes),formalWorkSha256:workSha256};
    assertCurrent();
-   const actorRole=action.projectFiles?'implementer':'background';q.authority().reserveAction(intent,action,actorRole,entry.authorization.test,observations);const resources:ResourceRequest[]=entry.budgets.filter(b=>b.phase==='candidate').map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:c.repository,operation:operation!,authorityIntent:intent,role:actorRole,actionSha256:hash(canonical(action))}));
-   stage={key:'round-'+(previous.request.round+1)+'/test-1',role:'test',candidate,inputSha256:hash(bundle.bytes),systemSha256:hash('existing fixed W2 verifier; no model'),materialSha256:hash(bundle.bytes),actorRole,directory:output,authorityIntent:intent,budgetIntent:intent,action,authorization:entry.authorization.test,resources};records.prepareStage(operation!,stage);
+   const actorRole=action.projectFiles?'implementer':'background';q.authority().reserveAction(intent,action,actorRole,testAuthorization,observations);const resources:ResourceRequest[]=entry.budgets.filter(b=>b.phase==='candidate').map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:c.repository,operation:operation!,authorityIntent:intent,role:actorRole,actionSha256:hash(canonical(action))}));
+   stage={key:'round-'+(previous.request.round+1)+'/test-1',role:'test',candidate,inputSha256:hash(bundle.bytes),systemSha256:hash('existing fixed W2 verifier; no model'),materialSha256:hash(bundle.bytes),actorRole,directory:output,authorityIntent:intent,budgetIntent:intent,action,authorization:testAuthorization,resources};records.prepareStage(operation!,stage);
    await checkResources(stage);
   };
   const checkResources=async(stage:FormalStage)=>{

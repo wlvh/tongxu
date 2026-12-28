@@ -1,5 +1,5 @@
 import {assertWorkCurrent} from './project-work-current.js';
-import {requireValidationFailure,assertValidationClosure,validValidationCorrectionDirectory,checkCorrectionBootstraps,captureCorrectionBootstrap,type CorrectionBootstrapAttempt,type CorrectionBootstrapBinding,type CorrectionBootstrapEvidence,type ValidationFailureProof} from './implementation-validation.js';
+import {checkSupplementSetups,requireValidationFailure,assertValidationClosure,validValidationCorrectionDirectory,checkCorrectionBootstraps,captureCorrectionBootstrap,type CorrectionBootstrapAttempt,type CorrectionBootstrapBinding,type CorrectionBootstrapEvidence,type ValidationFailureProof} from './implementation-validation.js';
 import {requireFirstSendProof,type FirstSendOrigin,type FirstSendProof,type ImplementationSourceRefusal} from './implementation-first-send.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {readFileSync,existsSync} from 'node:fs';
@@ -15,7 +15,7 @@ import type {TaskRecords} from './task-store.js';
 import type {ResourceRecords,ResourceOutcome} from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ImplementationRequest} from './issue-implementation.js';
-import type {SupplementRecoveryReference} from './implementation-ai.js';
+import {supplementOwnerDecision,type SupplementRecoveryReference} from './implementation-ai.js';
 import type {ImplementationOwnerTarget} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
 // Older readers rejected all test effects before inspecting their evidence.
@@ -315,12 +315,35 @@ export class IssueImplementations {
     this.checkCorrectionBootstrapForSend(source,id,proof,ref);
     assertValidationClosure(proof);
   }
+  startSupplementSetup(source:string,id:string,ref:SupplementRecoveryReference,observations:OwnerObservation[]){
+    return this.transaction(()=>{
+      const state=this.state(source,id),prepared=state.supplementRecovery;
+      if(!state.supplementTimedOut||!prepared||prepared.setupPending||
+         canonical(checkSupplementSetups(prepared.ref,prepared.setupDigests??[],{active:ref.nativeDirectory}).next)!==canonical(ref))
+        throw new Error('implementation_supplement_recovery_binding_changed');
+      this.checkValue(source,id,observations);
+      this.event('supplement_setup_started',this.key(source,id),{nativeDirectory:ref.nativeDirectory});
+    });
+  }
+  // Older controllers recorded a turn rejection and the problem, without
+  // separately sealing the closed setup. Admit only its exact empty-turn
+  // evidence, never an incomplete launch or a registered dispatch.
+  sealSupplementSetup(source:string,id:string,reason:string){
+    return this.transaction(()=>{
+      const state=this.state(source,id),prepared=state.supplementRecovery;
+      if(!state.supplementTimedOut||!prepared||state.result)return;
+      const sealed=prepared.setupDigests??[];
+      const {digests}=checkSupplementSetups(prepared.ref,sealed,{failure:reason});
+      if(prepared.setupPending&&digests.length===sealed.length)throw new Error('implementation_validation_bootstrap_unknown');
+      if(digests.length>sealed.length)this.event('supplement_setup_closed',this.key(source,id),{digest:digests.at(-1)});
+    });
+  }
   prepareSupplementRecovery(source:string,id:string,proof:EndedHostFailureProof,ref:SupplementRecoveryReference,observations:OwnerObservation[]){
     return this.transaction(()=>{
       const f=this.fixed(source,id);
       if(f.terminal||!f.dispatched||!f.request.nativeExecution||!f.request.continuation?.amendment||
          f.request.continuation.endedRepair||f.selected?.plan.resourceRequests.length||
-         f.events.some(e=>['issue_implementation_supplement_recovery_prepared','issue_implementation_first_input',
+         f.events.some(e=>['issue_implementation_supplement_recovery_dispatched','issue_implementation_first_input',
            'issue_implementation_validation_failed','issue_implementation_stopped'].includes(e.kind))||
          proof.record.failureKind!==endedNativeTimeout||proof.record.operation!==f.selected.operation||
          proof.record.requestSha256!==f.registered.requestSha256||proof.record.planSha256!==f.selected.plan.sha256||
@@ -330,13 +353,23 @@ export class IssueImplementations {
         throw new Error('implementation_supplement_recovery_binding_changed');
       this.checkValue(source,id,observations);
       assertEndedHostCurrent(proof);
-      this.event('supplement_recovery_prepared',this.key(source,id),{ref,proof:{record:proof.record,observation:proof.observation}});
+      const selected={ref,proof:{record:proof.record,observation:proof.observation}};
+      const existing=f.events.filter(e=>e.kind==='issue_implementation_supplement_recovery_prepared');
+      if(existing.length){
+        if(existing.length!==1||canonical(existing[0]!.data)!==canonical(selected))
+          throw new Error('implementation_supplement_recovery_binding_changed');
+        return;
+      }
+      this.event('supplement_recovery_prepared',this.key(source,id),selected);
     });
   }
   dispatchSupplementRecovery(source:string,id:string,proof:EndedHostFailureProof,ref:SupplementRecoveryReference,observations:OwnerObservation[]){
     return this.transaction(()=>{
       const f=this.fixed(source,id),prepared=f.events.find(e=>e.kind==='issue_implementation_supplement_recovery_prepared');
-      if(!prepared||canonical(prepared.data.ref)!==canonical(ref)||
+      const sealed=f.events.filter(e=>e.kind==='issue_implementation_supplement_setup_closed').map(e=>e.data.digest);
+      const setup=f.events.findLast(e=>['issue_implementation_supplement_setup_started','issue_implementation_supplement_setup_closed'].includes(e.kind));
+      if(!prepared||setup?.data.nativeDirectory!==ref.nativeDirectory||
+         canonical(checkSupplementSetups(prepared.data.ref,sealed,{active:ref.nativeDirectory}).next)!==canonical(ref)||
          canonical(prepared.data.proof)!==canonical({record:proof.record,observation:proof.observation})||
          f.events.some(e=>e.kind==='issue_implementation_supplement_recovery_dispatched'))
         throw new Error('implementation_supplement_recovery_binding_changed');
@@ -357,8 +390,10 @@ export class IssueImplementations {
        recovery&&(!result.nativeSessionResumed||result.sessionId!==recovery.sessionId))
       throw new Error('implementation_supplement_recovery_binding_changed');
     const continuation=f.events.find(e=>e.kind==='issue_implementation_first_input')?.data;if(canonical(result.firstInputContinuation??null)!==canonical(continuation??null))throw new Error('implementation_first_send_capture_changed');
+    const ownerDecision=recovery&&supplementOwnerDecision(result,
+      f.events.find(e=>e.kind==='issue_implementation_supplement_recovery_prepared')?.data.proof.record.initialTreeSha256);
     const correction=f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data;if(canonical(result.validationCorrection??null)!==canonical(correction??null)||result.status==='failed'&&(!correction&&!recovery||result.H1!==null)||
-      recovery&&(!['completed','failed','no_change'].includes(result.status)||!result.tests?.executionHealthy||
+      recovery&&!ownerDecision&&(!['completed','failed','no_change'].includes(result.status)||!result.tests?.executionHealthy||
         result.tests.testPlanSha256!==f.request.workspaceRequest.testPlanSha256||result.tests.candidateTreeSha256!==result.treeSha256||
         result.tests.passed!==(result.status!=='failed')||result.status==='no_change'&&result.coveringCandidate!==result.H0))throw new Error('implementation_validation_capture_changed');
     const resultSha256=this.blob(result);this.event('terminal',this.key(source,id),{operation:f.selected!.operation,resultSha256});
@@ -413,9 +448,14 @@ export class IssueImplementations {
     // A later preflight problem describes that check. The dispatch and the
     // original timeout remain independently verifiable until recovery starts.
     const dispatched=f.events.findLastIndex(e=>e.kind==='issue_implementation_dispatched');
+    const prepared=f.events.find(e=>e.kind==='issue_implementation_supplement_recovery_prepared')?.data;
+    const setupDigests=f.events.filter(e=>e.kind==='issue_implementation_supplement_setup_closed').map(e=>e.data.digest);
+    const setupPending=f.events.findLast(e=>['issue_implementation_supplement_setup_started','issue_implementation_supplement_setup_closed',
+      'issue_implementation_supplement_recovery_dispatched'].includes(e.kind))?.kind==='issue_implementation_supplement_setup_started';
+    const supplementRecovery=prepared?{...prepared,...(setupDigests.length?{setupDigests}:{}),...(setupPending?{setupPending}:{})}:null;
     const supplementTimedOut=!!f.request.continuation&&dispatched>=0&&
       f.events.slice(dispatched+1).some(e=>e.kind==='issue_implementation_problem'&&e.data.reason==='executor_wait_timeout')&&
       !f.events.some(e=>e.kind==='issue_implementation_supplement_recovery_dispatched');
-    return {source,id,workflow,lastRecordedAt:f.events.at(-1)?.observed_at??null,task:f.request.task,logicalOwner:f.request.continuation?.logicalOwner??f.request.task,supplement:!!f.request.continuation,issue:f.request.issue.number,H0:f.request.workspaceRequest.candidate.H,phase:f.terminal?'returned':f.events.some(e=>e.kind==='issue_implementation_validation_failed')&&!f.events.some(e=>e.kind==='issue_implementation_validation_correction')?'validation_failed':f.dispatched?'active_or_unknown':f.selected?'prepared':'registered',stopped:f.events.some(e=>e.kind==='issue_implementation_stopped'),reason,supplementTimedOut,supplementRecovery:f.events.find(e=>e.kind==='issue_implementation_supplement_recovery_prepared')?.data??null,readonlyFailureBlocked:f.events.findLast(e=>blocksHostFailureCheck(e,nativeTimeout))?.data.reason??null,operation:f.selected?.operation??null,requestSha256:f.registered.requestSha256,plan:f.selected?.plan??null,definitionConsent:f.events.find(e=>e.kind==='issue_implementation_definition_consent')?.data??null,nativeTimeoutFailure:f.events.findLast(e=>e.kind==='issue_implementation_native_timeout_failure_recorded')?.data??null,rejectedEditFailure:f.events.findLast(e=>e.kind==='issue_implementation_rejected_edit_failure_recorded')?.data??null,readonlyFailure:f.events.filter(e=>e.kind==='issue_implementation_readonly_failure_recorded').at(-1)?.data??null,validationFailure:f.events.find(e=>e.kind==='issue_implementation_validation_failed')?.data??null,validationCorrection:f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data??null,firstInputContinuation:f.events.find(e=>e.kind==='issue_implementation_first_input')?.data??null,firstInputRetired:f.events.find(e=>e.kind==='issue_implementation_first_input_dispatch')?.data.retired??null,result:f.terminal?JSON.parse(this.bytes(f.terminal.resultSha256).toString()):null};}
+    return {source,id,workflow,lastRecordedAt:f.events.at(-1)?.observed_at??null,task:f.request.task,logicalOwner:f.request.continuation?.logicalOwner??f.request.task,supplement:!!f.request.continuation,issue:f.request.issue.number,H0:f.request.workspaceRequest.candidate.H,phase:f.terminal?'returned':f.events.some(e=>e.kind==='issue_implementation_validation_failed')&&!f.events.some(e=>e.kind==='issue_implementation_validation_correction')?'validation_failed':f.dispatched?'active_or_unknown':f.selected?'prepared':'registered',stopped:f.events.some(e=>e.kind==='issue_implementation_stopped'),reason,supplementTimedOut,supplementRecovery,readonlyFailureBlocked:f.events.findLast(e=>blocksHostFailureCheck(e,nativeTimeout))?.data.reason??null,operation:f.selected?.operation??null,requestSha256:f.registered.requestSha256,plan:f.selected?.plan??null,definitionConsent:f.events.find(e=>e.kind==='issue_implementation_definition_consent')?.data??null,nativeTimeoutFailure:f.events.findLast(e=>e.kind==='issue_implementation_native_timeout_failure_recorded')?.data??null,rejectedEditFailure:f.events.findLast(e=>e.kind==='issue_implementation_rejected_edit_failure_recorded')?.data??null,readonlyFailure:f.events.filter(e=>e.kind==='issue_implementation_readonly_failure_recorded').at(-1)?.data??null,validationFailure:f.events.find(e=>e.kind==='issue_implementation_validation_failed')?.data??null,validationCorrection:f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data??null,firstInputContinuation:f.events.find(e=>e.kind==='issue_implementation_first_input')?.data??null,firstInputRetired:f.events.find(e=>e.kind==='issue_implementation_first_input_dispatch')?.data.retired??null,result:f.terminal?JSON.parse(this.bytes(f.terminal.resultSha256).toString()):null};}
   requests(source:string){return (this.db.prepare("SELECT data FROM events WHERE kind='issue_implementation_registered' ORDER BY id").all() as Row[]).map(e=>JSON.parse(e.data).value).filter(e=>e.source===source).map(e=>this.state(source,e.id));}
 }

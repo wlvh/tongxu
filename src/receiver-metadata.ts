@@ -1,3 +1,4 @@
+import {registeredNativeReceiver} from './receiver-native.js';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 type Row=Record<string,any>;
@@ -11,6 +12,11 @@ export function registeredReceiverMetadata(receiver:Row|undefined,blob:(sha:stri
   try{
     const plan=receiver.planSha256?JSON.parse(blob(receiver.planSha256).toString()):null,choice=plan?.ai?.roles?.receiver;
     if(choice?.tool==='kimi')base.tool='Kimi CLI';else if(choice&&choice.tool!=='claude')throw Error('original_provider_invalid');
+    if(plan?.nativeProject){
+      const receipt=registeredNativeReceiver(receiver,blob);
+      if(!receipt||![receipt.version,receipt.model,receipt.sessionId].every(label))throw Error('original_native_metadata_invalid');
+      return {...base,state:'recorded',version:receipt.version,model:receipt.model,session:receipt.sessionId,evidenceSha256:receipt.evidenceSha256};
+    }
     const read=(name:string)=>{const ref=receiver.blobs?.[name];if(!ref)throw Error('original_metadata_not_registered');const raw=blob(ref.sha256);if(raw.length!==ref.bytes||raw.length>2*1024*1024)throw Error('original_metadata_invalid');return {raw,value:JSON.parse(raw.toString()),sha256:ref.sha256};};
     if(choice?.tool==='kimi'){
       const names=['receiver-request.json','executable.json','session.json','selection.json'],parts=Object.fromEntries(names.map(name=>[name,read(name)])),request=parts['receiver-request.json']!.value,identity=parts['executable.json']!.value,session=parts['session.json']!.value,selected=parts['selection.json']!.value,completed=read('completed.json');

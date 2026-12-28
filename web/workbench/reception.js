@@ -1,5 +1,7 @@
 const pendingReceptions=new Set();
 const receptionReason=value=>({
+  formal_composition_review_prior_blockers:'同一组合的早期审核仍有未解决的问题，接收需等待处理。',
+  native_model_cyber_policy_refused:'Codex 明确拒绝了本次审核，未形成审核结论。',
   formal_delivery_composition_review_required:'当前受测组合缺少适用的正式依据。请核对原成员审核覆盖的行为，或取得组合自己的两席正式报告。',
   formal_composition_review_originals_unavailable:'组合原报告已保存，原会话捕获仍待核对。',
   formal_composition_review_stop_settlement_pending:'组审核已停止，原目标仍在占用。请沿原操作核对实际派发、退出和资源结算。',
@@ -88,10 +90,20 @@ async function openCompositionReviewReport(task,report,project){
     if(nonce!==reportNonce||project!==receptionProject()||!$('report-dialog').open)return;
     $('report-meta').textContent=compositionReviewLabel(r.state)+(r.executionKind==='fixture'?' · 明确协议样例':'')+
       ' · 受测 H '+r.subject.testedHead+' · 受测树 '+r.subject.testedTree+(r.originalsVerified?'':' · 原会话捕获待核');
-    const reviews=r.partialTurns?.map(turn=>turn.review)??(r.partialReview?[r.partialReview]:r.result.reviews);
-    if(r.partialReview)$('report-meta').textContent+=' · 已核实 '+reviews.length+' 个已结束回合，组合审核未完成';
-    $('report-body').textContent=reviews.map(seat=>seat.company+' · '+seat.report.verdict+'\n'+seat.report.report).join('\n\n────────\n\n');
-    if(r.partialUnjudged)$('report-body').textContent+='\n\nGoogle · '+receptionReason(r.partialUnjudged.reason)+
+    const turns=r.turns??r.partialTurns??(r.partialReview?[{review:r.partialReview,phase:'initial'}]:
+      (r.result?.reviews??[]).map(review=>({review,phase:'exchange'})));
+    if(!r.result)$('report-meta').textContent+=' · 已保存 '+turns.length+' 份报告，组合审核未完成';
+    const pages={correctness:0,impact:0};
+    const reports=turns.map(({seat,phase,review})=>{
+      const name=phase==='initial'?'初审':phase==='page'?'补读 '+(++pages[seat]):'交流';
+      const report=review.report;
+      return [review.company+' · '+name+' · '+report.verdict,report.report,
+        ...(report.findings??[]).map(f=>'P'+f.priority+' '+f.id+' · '+f.description+'\n'+f.evidence.join('、')),
+        ...(report.coverageGaps??[]).map(g=>'缺证 · '+g),...(report.ownerQuestions??[]).map(q=>'待本人决定 · '+q)].join('\n');
+    });
+    for(const finding of r.heldFindings??r.result?.unresolvedFindings??[])reports.push('仍未解决 · '+finding.id+'\n'+finding.description);
+    $('report-body').textContent=reports.join('\n\n────────\n\n');
+    if(r.partialUnjudged)$('report-body').textContent+='\n\n'+(r.partialUnjudged.seat==='correctness'?'Codex':'Google')+' · '+receptionReason(r.partialUnjudged.reason)+
       (r.partialUnjudged.refusal?'\n'+r.partialUnjudged.refusal:'');
     $('report-raw').textContent=JSON.stringify(r,null,2);document.querySelector('#report-original summary').textContent='查看准确组合、两席原件摘要与结论';
     $('report-original').hidden=false;
@@ -109,6 +121,13 @@ function receptionPanel(task){
   const project=receptionProject(),panel=append(el('section',null,'collaboration'),el('h3','来源补查与独立技术接收'),el('p','先核来源，再按当前材料和准确授权进入既有接收。来源补查本身不启动模型；技术接收不等于正式 PR 审核或本人接受。','small'));
   for(const entry of entries){const current=entry.currentMaterialMatches!==false,phase=entry.phase==='returned'?(current?'当前材料已有独立技术判断':'旧判断属于历史材料，当前不适用'):entry.controllerActive?'正在处理原接收请求':entry.phase==='not_started'?'当前材料尚未接收':'原接收已登记或结果待核';
     panel.append(el('strong',entry.investmentStopped?'当前范围已停止新增投入，原接收继续保留。':phase),el('p',entry.executionKind==='fixture'?'明确模型协议样例；非真实模型验收。':'使用已配置的原生接收入口。','small'));if(entry.eventSource?.some(s=>s.current===false))panel.append(el('p','来源当前不可核对，或H/B/目标已变化；请重新补查，必要时固定并验证新候选。旧报告继续保留。','small'));if(entry.problem)panel.append(el('p',receptionReason(entry.problem),'small'));
+    if(entry.refusal){
+      const r=entry.refusal;
+      panel.append(el('strong','原生接收程序明确拒绝了本次请求。没有技术判断，不会自动重发。'),
+        el('p',r.provider+' · '+r.model+' · '+r.version+' · 原会话 '+r.sessionId+' · 回合 '+r.turnId,'small'),
+        el('pre',r.message||'原程序没有提供拒绝说明。'),
+        el('p','候选 '+r.candidateH+' · 原操作 '+r.operation+' · 材料绑定 '+r.bindingHash+' · 输入摘要 '+r.inputSha256,'small'));
+    }
     const actions=el('div',null,'actions'),check=el('button','补查来源','outline');check.disabled=pendingReceptions.has(project+':'+entry.id);check.onclick=()=>receptionAction(entry,'check',project);actions.append(check);
     const registered=!!entry.operation&&['reserved','dispatch_registered','returned','closed_unresolved'].includes(entry.phase),start=el('button',registered?'查回当前原接收':'接收当前材料');start.disabled=!entry.available||(entry.investmentStopped&&!registered)||entry.controllerActive||pendingReceptions.has(project+':'+entry.id);start.onclick=()=>receptionAction(entry,'start',project);actions.append(start);
     if(entry.operation&&entry.phase==='returned'){const report=el('button','查看原接收全文','outline');report.onclick=()=>openReport(task,{id:entry.operation});actions.append(report);}

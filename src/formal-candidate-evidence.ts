@@ -25,15 +25,38 @@ export function proveUnstartedCandidateVerification(root:string,directory:string
   try{
     const reportBytes=originalFile(join(directory,'verification.json'),64*1024*1024),report=JSON.parse(reportBytes.toString());
     const plan=parsePlan(JSON.parse(planBytes.toString())),probe=join(directory,'docker-runtime','probe');
-    const proof=originalFile(join(probe,'execution.json'),4*1024*1024);
+    const runtime=join(directory,'docker-runtime');
     if(!plan.executor||report.kind!=='tongxu-verification'||report.planHash!==hash(planBytes)||report.status!=='partial'||
        report.executionComplete!==false||!Number.isFinite(Date.parse(report.finishedAt))||report.stages.length||
        report.inputs.length!==1||report.inputs[0].manifestHash!==manifestSha256||
-       readdirSync(directory).some(name=>name.startsWith('docker-tool-'))||
-       dockerTerminalEvidence(proof,plan.executor,probe)!=='not_started')
+       readdirSync(directory).some(name=>name.startsWith('docker-tool-')))
       throw new Error('formal_original_next_verifier_unknown');
-    return {evidence:new Map([[hash(reportBytes),reportBytes],[hash(proof),proof]]),
-      nextDirectory:join(root,'verification-after-unstarted-'+hash(Buffer.concat([reportBytes,proof])).slice(0,24))};
+    const originals=[reportBytes],names=readdirSync(runtime);
+    if(names.includes('probe')){
+      const proof=originalFile(join(probe,'execution.json'),4*1024*1024);
+      if(dockerTerminalEvidence(proof,plan.executor,probe)!=='not_started')throw new Error('formal_original_next_verifier_unknown');
+      originals.push(proof);
+    }else{
+      // Before a probe exists the only conclusive failure is a completed
+      // pair of read-only observations with at least one nonzero exit.
+      const calls=names.filter(name=>/^call-[a-f0-9-]{36}\.json$/.test(name)).sort();
+      if(calls.length!==2||names.some(name=>name!=='client-config'&&!calls.includes(name)))
+        throw new Error('formal_original_next_verifier_unknown');
+      const rows=calls.map(call=>{
+        const bytes=originalFile(join(runtime,call),16*1024*1024);
+        originals.push(bytes);
+        return JSON.parse(bytes.toString());
+      });
+      const base=['--host',plan.executor.endpoint,'--config',join(runtime,'client-config')];
+      for(const args of [['info','--format','{{json .}}'],['image','inspect',plan.executor.image]]){
+        const row=rows.find(r=>canonical(r.argv)===canonical([...base,...args]));
+        if(!row||!Number.isInteger(row.exit)||row.exit<0||!Number.isFinite(Date.parse(row.finishedAt)))
+          throw new Error('formal_original_next_verifier_unknown');
+      }
+      if(rows.every(row=>row.exit===0))throw new Error('formal_original_next_verifier_unknown');
+    }
+    return {evidence:new Map(originals.map(bytes=>[hash(bytes),bytes])),
+      nextDirectory:join(root,'verification-after-unstarted-'+hash(Buffer.concat(originals)).slice(0,24))};
   }catch(error){throw new Error('formal_original_next_verifier_unknown',{cause:error});}
 }
 

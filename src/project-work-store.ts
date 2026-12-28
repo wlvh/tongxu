@@ -65,6 +65,9 @@ export class ProjectWorkStore{
     if(!issueColumns.some(column=>column.name==='body_sha256'))db.exec('ALTER TABLE issue_proposals ADD COLUMN body_sha256 TEXT');
     db.exec('BEGIN IMMEDIATE');
     try{
+      const draftColumns=db.prepare('PRAGMA table_info(issue_proposals)').all();
+      if(!draftColumns.some(column=>column.name==='workflow_revision'))db.exec('ALTER TABLE issue_proposals ADD COLUMN workflow_revision TEXT');
+      if(!draftColumns.some(column=>column.name==='stopped'))db.exec('ALTER TABLE issue_proposals ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0');
       const publications=db.prepare('PRAGMA table_info(issue_proposal_publications)').all();
       if(!publications.some(column=>column.name==='abandoned_at'))db.exec('ALTER TABLE issue_proposal_publications ADD COLUMN abandoned_at TEXT');
       db.exec('CREATE UNIQUE INDEX IF NOT EXISTS project_open_issue_publication ON issue_proposal_publications(project) WHERE issue IS NULL AND abandoned_at IS NULL; DROP INDEX IF EXISTS project_pending_issue_publication; COMMIT');
@@ -152,19 +155,25 @@ export class ProjectWorkStore{
   }
   issueProposal(scope:ProjectChatScope,id?:string){
     const project=workProjectKey(scope);
-    const row=id?this.db.prepare('SELECT id,goal,head,body_sha256 FROM issue_proposals WHERE project=? AND id=?').get(project,id)
-      :this.db.prepare('SELECT id,goal,head,body_sha256 FROM issue_proposals WHERE project=? ORDER BY rowid DESC LIMIT 1').get(project);
-    return row as {id:string;goal:string;head:string|null;body_sha256:string|null}|undefined;
+    const row=id?this.db.prepare('SELECT * FROM issue_proposals WHERE project=? AND id=?').get(project,id)
+      :this.db.prepare('SELECT * FROM issue_proposals WHERE project=? ORDER BY rowid DESC LIMIT 1').get(project);
+    return row as {id:string;goal:string;head:string|null;body_sha256:string|null;workflow_revision:string|null;stopped:number}|undefined;
   }
-  registerIssueProposal(scope:ProjectChatScope,id:string,goal:string,head:string){
-    this.db.prepare('INSERT OR IGNORE INTO issue_proposals (project,id,goal,head) VALUES (?,?,?,?)').run(workProjectKey(scope),id,goal,head);
+  stopIssueProposal(scope:ProjectChatScope,id:string){
+    const result=this.db.prepare('UPDATE issue_proposals SET stopped=1 WHERE project=? AND id=? AND body_sha256 IS NULL')
+      .run(workProjectKey(scope),id);
+    if(result.changes!==1)throw new Error('project_issue_draft_original_changed');
+  }
+  registerIssueProposal(scope:ProjectChatScope,id:string,goal:string,head:string,revision:string|null=null){
+    this.db.prepare('INSERT OR IGNORE INTO issue_proposals (project,id,goal,head,workflow_revision) VALUES (?,?,?,?,?)')
+      .run(workProjectKey(scope),id,goal,head,revision);
     const stored=this.issueProposal(scope,id);
     if(stored?.goal!==goal)throw new Error('project_issue_draft_request_is_fixed');
-    if(!stored.head)throw new Error('project_issue_draft_original_changed');
+    if(stored.stopped||stored.workflow_revision!==revision||!stored.head)throw new Error('project_issue_draft_original_changed');
     return stored.head;
   }
   sealIssueProposal(scope:ProjectChatScope,id:string,bodySha256:string){
-    const result=this.db.prepare('UPDATE issue_proposals SET body_sha256=? WHERE project=? AND id=? AND (body_sha256 IS NULL OR body_sha256=?)')
+    const result=this.db.prepare('UPDATE issue_proposals SET body_sha256=? WHERE project=? AND id=? AND stopped=0 AND (body_sha256 IS NULL OR body_sha256=?)')
       .run(bodySha256,workProjectKey(scope),id,bodySha256);
     if(result.changes!==1)throw new Error('project_issue_draft_original_changed');
   }

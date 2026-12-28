@@ -93,7 +93,9 @@ export class ProjectChat{
   private constructor(private config:ProjectChatConfig,private db:DatabaseSync,private read:Reader,private verify:(scope:ProjectChatScope)=>Promise<void>,private supplements?:SupplementConsumer,private work?:ProjectWorkConsumer){}
   static async open(config:ProjectChatConfig,read:Reader,verify:(scope:ProjectChatScope)=>Promise<void>,supplements?:SupplementConsumer,work?:ProjectWorkConsumer){
     validateProjectChatConfig(config);if(!await exists(config.root))await privateDirectory(config.root,true);else await privateDirectory(config.root,false);
-    const path=join(config.root,'conversations.sqlite');try{await writeFile(path,'',{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST')throw e;}await regular(path,64*1024*1024);
+    const path=join(config.root,'conversations.sqlite');try{await writeFile(path,'',{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST')throw e;}
+    const st=lstatSync(path);
+    if(!st.isFile()||st.nlink!==1||realpathSync(path)!==path)throw new Error('invalid_repair_file');
     const db=new DatabaseSync(path);db.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA foreign_keys=ON;PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,account INTEGER NOT NULL,repository INTEGER NOT NULL,node_id TEXT NOT NULL,name TEXT NOT NULL,title TEXT NOT NULL,created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,conversation TEXT NOT NULL REFERENCES conversations(id),parent TEXT,question TEXT NOT NULL,phase TEXT NOT NULL,created_at TEXT NOT NULL,finished_at TEXT,pid INTEGER,owner TEXT,problem TEXT,report TEXT,receipt TEXT);
@@ -366,7 +368,7 @@ export class ProjectChat{
   }
   private static readSharedSupplement<T>(root:string,read:(db:DatabaseSync)=>T){
     const path=join(root,'conversations.sqlite'),st=lstatSync(path);
-    if(!st.isFile()||st.nlink!==1||st.size>64*1024*1024||realpathSync(path)!==path)
+    if(!st.isFile()||st.nlink!==1||realpathSync(path)!==path)
       throw new Error('project_shared_supplement_binding_changed');
     const db=new DatabaseSync(path,{readOnly:true});
     try{db.exec('BEGIN');return read(db);}finally{db.close();}
@@ -593,7 +595,9 @@ export class ProjectChat{
   private insertSharedSupplementGroup(scope:ProjectChatScope,conversation:string,requestId:string,text:string,targets:string[],coordination:SupplementCoordination|null){
     this.ensureConversation(scope,conversation,text.slice(0,80));
     const rows=this.supplementRows(conversation),texts=[...new Map(rows.map(row=>[row.original_id??row.id,this.supplementText(row)])).values()];
-    if(rows.length+targets.length>32||Buffer.byteLength(canonical(texts))+Buffer.byteLength(text)>192*1024)throw new Error('project_supplement_history_limit');
+    // A checked continuation can only replace the original group once.
+    // It repeats its text and member count, so it has bounded space of its own.
+    if(!coordination?.continuedFrom&&(rows.length+targets.length>32||Buffer.byteLength(canonical(texts))+Buffer.byteLength(text)>192*1024))throw new Error('project_supplement_history_limit');
     const at=now();
     this.db.prepare('INSERT INTO task_supplement_groups (id,conversation,text,created_at,targets,coordination) VALUES (?,?,?,?,?,?)')
       .run(requestId,conversation,text,at,canonical(targets),coordination?canonical(coordination):null);

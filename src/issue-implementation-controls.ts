@@ -13,7 +13,7 @@ import {readEndedReadonlyImplementationFailure,readEndedNativeImplementationFail
 import {captureImplementationAI,parseImplementationAI,readExternalImplementation,readExternalImplementationRefusal,readImplementationCapture,readAcceptedNativeImplementation,verifyImplementationModel,type ImplementationAI,type SupplementRecoveryReference} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit,repositoryFiles,type FixedRepository,type RegisteredWorkValidation} from './project-work-preparation.js';
-import {assertFixedWorkspaceSnapshot,observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
+import {assertFixedWorkspaceSnapshot,checkSupplementSetups,supplementTransport,observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
 import {workValidationDefinition,definitionConsentContents,definitionScopeAllows} from './work-validation-definition.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
 import {readCodexCyberRefusal,type NativeCommandDecision} from './repair-native.js';
@@ -852,10 +852,14 @@ export class IssueImplementationControls{
   async failureRestartFiles(id:string,requestId:string,expected:Row){
     const info=await this.failureRestartInfo(id,requestId,expected.resumeNative===true);if(canonical(info)!==canonical({operation:expected.operation,requestSha256:expected.requestSha256,planSha256:expected.planSha256,failureSha256:expected.failureSha256,...(expected.failureKind?{failureKind:expected.failureKind}:{}),...(expected.project?{project:expected.project}:{}),...(expected.resumeNative===true?{resumeNative:true}:{})}))throw new Error('implementation_validation_original_changed');
     const q=await QueueStore.open(this.entry(id).store);try{const s=q.issueImplementations().state(id,requestId),record=isRestartableHostFailure(s.result?.failureKind)?(await readEndedHostReport(s),recordedHostFailure(s).record):await readRecordedValidationFailure(s),lease=s.result?.failureClosure?.lease;if(!lease)throw new Error('implementation_failure_release_unknown');
-      const paths=s.result?.failureKind===endedNativeTimeout?Object.keys(await tree(s.plan.workspace,true,true)):
-        info.project?Object.keys(JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString())):
+      const closure=[join(s.plan.workspace,'.git/index'),join(s.plan.operationRoot,'failure-close/result.json'),
+        join(lease.operation,'ownership-history',lease.generation+'-released.json'),join(lease.operation,'ownership-history',lease.generation+'-lock.json')];
+      // assertWorkCurrent checks the sealed test inventory and reconstructs
+      // the exact native workspace. Only the later release needs a new seal.
+      if(s.result?.failureKind===endedNativeTimeout)return closure;
+      const paths=info.project?Object.keys(JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString())):
         s.plan.request.workspaceRequest.materialPaths;
-      return [...Object.keys(record.files),...paths.map((p:string)=>join(s.plan.workspace,p)),join(s.plan.workspace,'.git/index'),join(s.plan.operationRoot,'failure-close/result.json'),join(lease.operation,'ownership-history',lease.generation+'-released.json'),join(lease.operation,'ownership-history',lease.generation+'-lock.json')];
+      return [...Object.keys(record.files),...paths.map((p:string)=>join(s.plan.workspace,p)),...closure];
     }finally{q.close();}
   }
   private definitionConsentBaseline(q:QueueStore,entry:Entry,s:Row){return (s.plan.request.continuation&&entry.workRequestId?q.issueImplementations().state(entry.id,entry.workRequestId):s).definitionConsent?.baseline as string|undefined;}
@@ -1270,11 +1274,23 @@ export class IssueImplementationControls{
         testPlanSha256:tests.testPlanSha256,resultSha256:hash(canonical(tests)),requirementsSha256:hash(canonical({goal,acceptance})),image,passed:tests.passed};
     }finally{q.close();}
   }
+  private async workspaceObservation(state:Row){
+    const {workspaceRequest,editProfile,nativeExecution}=state.plan.request;
+    const diff=await git(state.plan.workspace,['diff','--no-ext-diff','--no-textconv',state.H0,'--',...workspaceRequest.allowedPaths]);
+    const added=workspaceRequest.projectFiles?await retainedProjectAdditions(state.plan.workspace,state.plan.operationRoot,state.H0,
+      {protectedPaths:workspaceRequest.protectedPaths},editProfile,!!nativeExecution).catch(()=>null):null;
+    return {diff:[diff,added?.diff].filter(Boolean).join('\n'),...(added?{retainedAdditions:added.additions}:{}),
+      ...(workspaceRequest.projectFiles&&(!added||added.incomplete)?{evidenceGap:'retained_additions_unverified'}:{}),observationOnly:true};
+  }
   async report(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
     const state=q.issueImplementations().state(id,requestId);
     if(state.result){
       let testedImage:string|undefined;
       const report=await readImplementationResult(state,image=>{testedImage=image;}),request=state.plan?.request as ImplementationRequest|undefined;
+      if(report.failureKind===endedNativeTimeout){
+        const observation=await this.workspaceObservation(state).catch(()=>({evidenceGap:'retained_workspace_unverified'}));
+        return {...report,...observation};
+      }
       const H=provenHead(report);
       if(!request||!H||report.tests?.passed!==true)return report;
       const {goal,acceptance}=q.tasks().definition(state.task),continuation=request.continuation,amendment=continuation?.amendment;
@@ -1291,13 +1307,13 @@ export class IssueImplementationControls{
     let refusal=null;
     if(state.plan&&['native_model_cyber_policy_refused','native_model_refused'].includes(state.reason)){
       const fixed=state.plan,correction=state.validationCorrection,first=state.firstInputContinuation;
-      const recovery=state.supplementRecovery?.ref;
+      const recovery=state.supplementRecovery&&supplementTransport(state.supplementRecovery.ref,state.supplementRecovery.setupDigests??[]);
       const native=recovery?.nativeDirectory??correction?.nativeDirectory??first?.nativeDirectory??join(fixed.operationRoot,'implementer');
       try{
         if(state.reason==='native_model_cyber_policy_refused'){
           if(recovery){
             const planBytes=await regular(fixed.path),manifest=JSON.parse((await regular(join(fixed.operationRoot,'input-manifest.json'))).toString());
-            if(native!==join(fixed.operationRoot,'supplement-recovery','native')||hash(planBytes)!==fixed.sha256||
+            if(state.supplementRecovery.ref.nativeDirectory!==join(fixed.operationRoot,'supplement-recovery','native')||hash(planBytes)!==fixed.sha256||
                manifest.planSha256!==fixed.sha256||hash(canonical(state.supplementRecovery.proof))!==recovery.proofSha256)
               throw new Error('implementation_supplement_recovery_binding_changed');
             await verifyImplementationModel(fixed.request,JSON.parse(planBytes.toString()),manifest,native,false,recovery);
@@ -1318,10 +1334,7 @@ export class IssueImplementationControls{
       return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,status:'validation_failed',completeCapture:true,H0:state.H0,H1:null,report:record.report,tests:record.tests,changed:record.changed,validationFailed:true,...proof?.readback,...(state.validationCorrection?{correctionState:refusal?'model_refused':'sent_or_unknown'}:{}),...(refusal?{refusal}:{})};
     }catch{/* Incomplete originals remain an observation. */}
     if(!state.plan)throw new Error('implementation_original_report_not_available');
-    const {workspaceRequest}=state.plan.request;
-    const diff=await git(state.plan.workspace,['diff','--no-ext-diff','--no-textconv',state.H0,'--',...workspaceRequest.allowedPaths]);
-    const added=projectFiles?await retainedProjectAdditions(state.plan.workspace,state.plan.operationRoot,state.H0,{protectedPaths:workspaceRequest.protectedPaths},state.plan.request.editProfile).catch(()=>null):null;
-    return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,status:refusal?'model_refused':'partial_or_unknown',completeCapture:false,H0:state.H0,H1:null,report:null,reason:state.reason,...(refusal?{refusal}:{}),diff:[diff,added?.diff].filter(Boolean).join('\n'),...(added?{retainedAdditions:added.additions}:{}),...(projectFiles&&(!added||added.incomplete)?{evidenceGap:'retained_additions_unverified'}:{}),observationOnly:true,originalExecutionRetained:true};
+    return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,status:refusal?'model_refused':'partial_or_unknown',completeCapture:false,H0:state.H0,H1:null,report:null,reason:state.reason,...(refusal?{refusal}:{}),...await this.workspaceObservation(state),originalExecutionRetained:true};
   }finally{q.close();}}
   async failureLog(id:string,requestId:string,selection:ValidationLogSelection){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
     const state=q.issueImplementations().state(id,requestId);
@@ -1728,7 +1741,7 @@ export class IssueImplementationControls{
         !await exists(join(state.plan.workspace,'.git','tongxu-writer.json'))&&state.plan.resourceRequests.every((resource:string)=>!!q.resources().settledOutcome(resource));
       const adopted=!!amendment&&!!recipient&&acceptedRequirement&&(!endedRepair||approvalVerified);
       const nativeSessionResumed=report?.nativeSessionResumed===true;
-      return {ready:false,resumable:resumable&&(!endedRepair||approvalVerified),...(recoveryAvailable?{recoveryAvailable:true}:{}),successful:endedRepair?ordinaryRepairSettled:successful,...(endedRepair?{endedRepair,ordinaryRepairSettled}:{}),...(planning?{planning}:{}),...(amendment?{issue:state.issue,delivered:!!recipient,recipient,adopted,dispatchRecorded:state.phase==='active_or_unknown'||!!report,requirementSha256:amendment.inputSha256,reviewRun:amendment.reviewRun,coveringCandidate:adopted?coveringCandidate:null,...(amendment.shared?{sharedDecisionSha256:amendment.shared.inputSha256}:{})}:{}),status:state.phase,reason:state.reason||(environmentChanged?'project_supplement_test_environment_changed':endedRepair&&!approvalVerified?'project_supplement_review_required':problem??source?.reason??null),operation:state.operation,task:state.task,H0:state.H0,H1:state.result?.H1??null,completeCapture:state.result?.completeCapture===true,report:report?.report??null,sessionId:report?.sessionId??null,newNativeContext:!nativeSessionResumed,nativeSessionResumed,...(historical?{historical:true}:{})};
+      return {ready:false,resumable:resumable&&(!endedRepair||approvalVerified),...(recoveryAvailable?{recoveryAvailable:true}:{}),successful:endedRepair?ordinaryRepairSettled:successful,...(endedRepair?{endedRepair,ordinaryRepairSettled}:{}),...(planning?{planning}:{}),...(amendment?{issue:state.issue,delivered:!!recipient,recipient,adopted,dispatchRecorded:state.phase==='active_or_unknown'||state.phase==='validation_failed'||!!report,requirementSha256:amendment.inputSha256,reviewRun:amendment.reviewRun,coveringCandidate:adopted?coveringCandidate:null,...(amendment.shared?{sharedDecisionSha256:amendment.shared.inputSha256}:{})}:{}),status:state.phase,reason:state.reason||(environmentChanged?'project_supplement_test_environment_changed':endedRepair&&!approvalVerified?'project_supplement_review_required':problem??source?.reason??null),operation:state.operation,task:state.task,H0:state.H0,H1:state.result?.H1??null,completeCapture:state.result?.completeCapture===true,report:report?.report??null,sessionId:report?.sessionId??null,newNativeContext:!nativeSessionResumed,nativeSessionResumed,...(historical?{historical:true}:{})};
     }finally{q.close();}
   }
   private async supplementMaterial(entry:Entry,source:{path:string;H:string},transitions:{before:string;after:string}[]){
@@ -1757,9 +1770,18 @@ export class IssueImplementationControls{
   }
   private canRecoverSupplement(state:Row){
     const request=state.plan?.request;
-    return state.phase==='active_or_unknown'&&state.supplementTimedOut&&!state.stopped&&
-      !state.supplementRecovery&&!state.firstInputContinuation&&!state.validationFailure&&!!request?.nativeExecution&&
-      !!request.continuation?.amendment&&!request.continuation.endedRepair;
+    if(state.phase!=='active_or_unknown'||!state.supplementTimedOut||state.stopped||
+       state.firstInputContinuation||state.validationFailure||!request?.nativeExecution||
+       !request.continuation?.amendment||request.continuation.endedRepair)return false;
+    const prepared=state.supplementRecovery;
+    if(!prepared)return true;
+    // A missing dispatch alone cannot rule out an uncertain bootstrap.
+    if(prepared.setupPending||prepared.proof?.record?.failureKind!==endedNativeTimeout||
+       prepared.ref?.proofSha256!==hash(canonical(prepared.proof))||
+       prepared.proof.observation?.generation!==1||!prepared.proof.observation.checkId||
+       prepared.ref.nativeDirectory!==join(state.plan.operationRoot,'supplement-recovery','native'))return false;
+    try{checkSupplementSetups(prepared.ref,prepared.setupDigests??[],{failure:state.reason});return true;}
+    catch{return false;}
   }
   private async recoverSupplement(entry:Entry,id:string,before:()=>void){
     const key=entry.id+':'+id;
@@ -1769,8 +1791,12 @@ export class IssueImplementationControls{
       try{
         const original=records.state(entry.id,id);
         return await withQueueRepairLock(entry.store,original.operation,async()=>{
-          const state=records.state(entry.id,id);
+          let state=records.state(entry.id,id);
           if(!this.canRecoverSupplement(state))throw new Error('implementation_supplement_recovery_binding_changed');
+          if(state.supplementRecovery){
+            records.sealSupplementSetup(entry.id,id,state.reason??'');
+            state=records.state(entry.id,id);
+          }
           const fixed=state.plan,request=fixed.request as ImplementationRequest,continuation=request.continuation!;
           const authority=q.authority(),profile=authority.configuration().profile;
           const {authorization,missing}=this.supplementAuthority(q,entry,state);
@@ -1794,7 +1820,9 @@ export class IssueImplementationControls{
           };
           await refresh();
           const verification=await this.checkSupplementApproval(entry,q,continuation);
-          const proof=await readEndedNativeImplementationFailure(state,{checkId:randomUUID(),generation:1,controllerReturned:true,supplementRecovery:true});
+          const retained=state.supplementRecovery?.proof;
+          const proof=await readEndedNativeImplementationFailure(state,{
+            checkId:retained?.observation.checkId??randomUUID(),generation:1,controllerReturned:true,supplementRecovery:true,retained});
           const manifestPath=join(fixed.operationRoot,'input-manifest.json');
           const manifest=JSON.parse((await regular(manifestPath)).toString());
           const input=canonical({
@@ -1807,17 +1835,23 @@ export class IssueImplementationControls{
             ...['binding.json','launch.json','native-project.json','process.json','native-boundary-failure.json'].map(name=>join(proof.record.nativeDirectory,name)),
             ...['process.json','stdin.ndjson','stdout.ndjson'].map(name=>join(proof.record.history,name))
           ].map(path=>{const digest=proof.record.files[path];if(!isAuthorityDigest(digest))throw new Error('implementation_supplement_recovery_binding_changed');return [path,digest];}));
-          const ref:SupplementRecoveryReference={nativeDirectory:join(fixed.operationRoot,'supplement-recovery','native'),
+          const originalRef:SupplementRecoveryReference={nativeDirectory:join(fixed.operationRoot,'supplement-recovery','native'),
             inputSha256:hash(input),proofSha256:proof.proofSha256,sessionId:proof.record.sessionId,
             reportWaitMs:Math.max(proof.plan.timeoutMs,600000),
             capture:{directory:proof.record.nativeDirectory,history:proof.record.history,files,sameSupplement:true}};
-          before();records.prepareSupplementRecovery(entry.id,id,proof,ref,observations);
+          before();records.prepareSupplementRecovery(entry.id,id,proof,originalRef,observations);
+          const sealed=state.supplementRecovery?.setupDigests??[];
+          const ref=checkSupplementSetups(originalRef,sealed).next;
           const accepting=()=>{before();if(!this.accepting||this.retired.has(entry.id))throw new Error('implementation_stopped');};
           const result=await runNativeSupplementRecovery(proof,request,manifest,ref,input,{
-            refresh,refreshIssue,testImage:verification.imageId,unsent:()=>{},
+            refresh,refreshIssue,testImage:verification.imageId,unsent:()=>{},priorSetups:sealed,
+            beforeNativeLaunch:()=>{accepting();records.startSupplementSetup(entry.id,id,ref,observations);},
             check:(effect,shared)=>{accepting();this.checkImplementation(q,entry.id,id,observations,effect,shared);},
             dispatch:()=>{accepting();records.dispatchSupplementRecovery(entry.id,id,proof,ref,observations);},
             nativeCommandSession:(session,respond)=>this.nativeCommandSessions.set(key,{session,respond})
+          }).catch(error=>{
+            records.sealSupplementSetup(entry.id,id,error instanceof Error?error.message:'');
+            throw error;
           });
           const completed=records.complete(entry.id,id,result);
           q.tasks().observe(q.tasks().definition(state.task),await observeTaskWorkspace(q.tasks().definition(state.task)));
@@ -1838,10 +1872,11 @@ export class IssueImplementationControls{
       if(canonical(existing.continuation?.endedRepair??null)!==canonical(endedRepair??null))throw new Error('formal_repair_inbox_binding_changed');
       await this.boundSupplement(target,id,text);beforeRegistration();
       const queue=await QueueStore.open(entry.store);
-      let recoverable=false;
-      try{recoverable=this.canRecoverSupplement(queue.issueImplementations().state(target.source,id));}finally{queue.close();}
-      if(recoverable){
-        if(explicit&&!prepareOnly)await this.recoverSupplement(entry,id,beforeRegistration);
+      let state;
+      try{state=queue.issueImplementations().state(target.source,id);}finally{queue.close();}
+      const recoverable=this.canRecoverSupplement(state);
+      if(recoverable||state.supplementRecovery){
+        if(recoverable&&explicit&&!prepareOnly)await this.recoverSupplement(entry,id,beforeRegistration);
         return id;
       }
       await this.prepareSelected(target.source,{requestId:id,issueNumber:existing.issue.number},{entry,continuation:existing.continuation!,beforeRegistration});

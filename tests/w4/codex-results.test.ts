@@ -71,6 +71,25 @@ test('a resume reply establishes the root only for the one bound correction stre
   assert.equal(parseCodexResult(encode(prior),b).handoffReady,false);
 });
 
+test('only bound local history replies may exceed a MiB without becoming the resumed answer',()=>{
+ const thread={...rootFrame().params.thread,ephemeral:false};
+ const ack={id:9,result:{thread}},history={...thread,turns:[{items:[{text:'x'.repeat(1024*1024)}]}]};
+ for(const [role,repository] of [['implementer','local/project-repair'],['reviewer','local/project-issue-review']] as const){
+  const b:ResultBinding={...single(),protocol:'codex-app-server/thread-turn-v1',runtimeVersion:version,role,nativeResumeReplyId:9,
+   candidate:{kind:'local-git',repository,pr:null,H:'a'.repeat(40),B:'b'.repeat(40),target:'project-base'}};
+  const first={id:8,result:{thread:history}},second={id:10,result:{thread:history}};
+  const fresh=turnFrames('turn-one');
+  const result=parseCodexResult(encode([first,ack,second,...fresh]),b);
+  assert.equal(result.status,'final_observed');assert.equal(result.turns[0]!.final!.text,finalText+'turn-one');
+  assert.equal(parseCodexResult(encode([first,ack,second]),b).handoffReady,false);
+  for(const bad of [{...first,method:'item/completed'},{id:8,result:{thread:{...history,sessionId:'other'}}},
+    {id:8,result:{thread:{...history,id:'other'}}},{id:8,result:{text:'x'.repeat(1024*1024)}}])
+   assert.ok(parseCodexResult(encode([bad,ack,...fresh]),b).gaps.includes('result_frame_limit'));
+  const {nativeResumeReplyId:_,...noResume}=b;
+  assert.ok(parseCodexResult(encode([first,...singleFrames()]),noResume).gaps.includes('result_frame_limit'));
+ }
+});
+
 test('child-thread PASS, commentary, null/absent phase and RPC replies cannot become final', () => {
   for (const phase of ['commentary', 'partial_answer', null, undefined, 'unknown']) {
     const f = singleFrames(); f[2].params.item.phase = phase; f[3].params.turn.items[0].phase = phase;

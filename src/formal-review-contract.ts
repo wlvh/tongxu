@@ -106,8 +106,23 @@ export function dualFormalBatch(candidate:FormalCandidate,correctness:FormalRevi
 // Apply the same hold before sending verification, replaying a PASS or
 // recovering a fix. Only paged readers can consume the page request syntax.
 // Older or inline requests have no evidence verification protocol.
-export function dualReviewDecision(request:{candidate:FormalCandidate;material:{reviewPages?:unknown};verifyReviewCoverage?:true},
-  correctness:FormalReview[],impact:FormalReview[]){
+export function dualReviewDecision(request:{candidate:FormalCandidate;material:{reviewPages?:unknown;sha256?:string};verifyReviewCoverage?:true},
+  correctness:FormalReview[],impact:FormalReview[],history?:{round:number;stages:readonly {
+    stage:{key:string;candidate:FormalCandidate;materialSha256:string};returned?:{result:any}|null
+  }[]}){
+  // A replacement changes the sessions only. Feed earlier claims through
+  // the same deduplication and two-seat verification as this round's claims.
+  if(history){
+    const previous=(seat:string)=>history.stages.flatMap(({stage,returned})=>{
+      const match=/^round-([1-9]\d*)\/(correctness|impact)-(initial|material-\d+|exchange|final)$/.exec(stage.key);
+      if(!returned||!match||match[2]!==seat||Number(match[1])>=history.round)return [];
+      if(!sameFormalCandidate(stage.candidate,request.candidate)||stage.materialSha256!==request.material.sha256)
+        throw new Error('formal_original_reviews_required');
+      return [validateFormalReview(seat==='impact'?returned.result.report:returned.result,stage.candidate.H,stage.materialSha256)];
+    });
+    correctness=[...previous('correctness'),...correctness];
+    impact=[...previous('impact'),...impact];
+  }
   const reports=[...correctness,...impact];
   if(reports.some(report=>report.ownerQuestions.length))return {hold:'owner_decision' as const};
   const paged=!!request.material.reviewPages;

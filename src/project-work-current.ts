@@ -22,9 +22,10 @@ import {ExtraCliSession} from './additional-cli.js';
 import {isAdditionalProgram} from './ai-programs.js';
 import {modelChoice} from './ai-execution.js';
 import {confirmedNativeClaudeSubscription,nativeClaudeProjectIdentity} from './live-claude-project.js';
+export const workCurrentCheckBytes=32*1024*1024;
 export type CurrentCheckRef={path:string;sha256:string};
 type Row=Record<string,any>;
-const read=(path:string)=>{const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>implementationFileBytes(path,32*1024*1024)||realpathSync(path)!==path)throw new Error('project_work_current_check_changed');return readFileSync(path);};
+const read=(path:string)=>{const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>implementationFileBytes(path,workCurrentCheckBytes)||realpathSync(path)!==path)throw new Error('project_work_current_check_changed');return readFileSync(path);};
 const frames=(path:string)=>read(path).toString().trim().split('\n').filter(Boolean).map(x=>JSON.parse(x));
 function predecessor(value:Row,live:boolean){
  const p=value.binding.predecessor;if(!p)return;const q=new DatabaseSync(join(p.store,'queue.sqlite'),{readOnly:true});
@@ -45,7 +46,10 @@ function predecessor(value:Row,live:boolean){
        !isRestartableHostFailure(result.failureKind)||p.failureKind!==result.failureKind||proof?.record.failureKind!==result.failureKind||result.H0!==value.binding.H||(native?!request.nativeExecution:!proof?.record.projectFiles)||
        proof.proofSha256!==result.proofSha256||hash(canonical({record:proof.record,observation:proof.observation}))!==result.proofSha256||
        hash(canonical(proof.record))!==p.failureSha256||proof.record.operationRoot!==fixed.plan.operationRoot||
-       Object.entries(proof.record.files).some(([path,sha])=>value.files[path]!==sha))throw new Error('project_work_restart_predecessor_changed');
+       // The frozen failure digest binds the entire inventory, including
+       // every test checkout. Re-read its originals even for compact checks.
+       Object.entries(proof.record.files).some(([path,sha])=>
+         (native&&!Object.hasOwn(value.files,path)?hash(read(path)):value.files[path])!==sha))throw new Error('project_work_restart_predecessor_changed');
     if(edit){
       const record=proof.record;
       assertRejectedEditInventory(record.operationRoot,record.editInventory.helpers,record.editInventory.modelSelection,true);
@@ -206,7 +210,8 @@ export async function sealWorkCurrent(path:string,binding:Row,observedAt:string,
  for(const directory of directories)await walk(directory);
  for(const path of extraFiles)await seal(path);
  const value={schemaVersion:1,kind:'tongxu-project-work-current-check',binding,observedAt,expiresAt:new Date(Date.parse(observedAt)+duration).toISOString(),duration,files};
- const raw=canonical(value);await writeFile(path,raw,{flag:'wx',mode:0o600});const ref={path,sha256:hash(raw)};assertWorkCurrent(ref,binding);return ref;
+ const raw=canonical(value);if(Buffer.byteLength(raw)>workCurrentCheckBytes)throw new Error('project_work_current_check_limit');
+ await writeFile(path,raw,{flag:'wx',mode:0o600});const ref={path,sha256:hash(raw)};assertWorkCurrent(ref,binding);return ref;
 }
 /** Synchronous last-effect guard; freshness never slides on reentry. */
 export function assertWorkCurrent(ref:CurrentCheckRef,binding?:Row,historical=false){

@@ -1,3 +1,6 @@
+import {reviewBlockers,type FormalReview} from './formal-review-contract.js';
+import {formalReviewWait} from './formal-review-wait.js';
+import {observeFormalSubscription,SubscriptionInspectionError} from './formal-subscription.js';
 import {randomUUID} from 'node:crypto';
 import {isAbsolute,join,resolve} from 'node:path';
 import {scopeBodyHash,type ActionRequest} from './authority-contract.js';
@@ -5,7 +8,7 @@ import {readOwnerSource} from './authority-source.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {canonical} from './comparison.js';
 import {assertCompositionGit} from './composition-git.js';
-import {compositionMemberWorkSha256,compositionReviewSourcesSha,compositionSourceStores,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
+import {compositionMemberWorkSha256,compositionReviewSourcesSha,compositionSourceStores,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewPartial,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
 import type {Composition} from './composition.js';
 import {eventMaterialHash,readEventSource} from './event-source.js';
 import {assertExternalExecutable,selectExternalExecutable} from './external-executable.js';
@@ -16,7 +19,7 @@ import {assertFormalTestPlan} from './formal-project-work-tests.js';
 import {formalWorkCriteria} from './project-work.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {readFirstCompositionReviewTurn,readProjectIssueReview,readStoppedCompositionReview,runProjectIssueReview,type IssueReviewApproval,type IssueReviewCommandControl,type ReviewMaterial} from './project-issue-review.js';
-import {reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
+import {assertReviewCaptureFiles,reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
 import type {QueueStore} from './queue-store.js';
 import type {RepairConfig} from './repair.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
@@ -31,10 +34,11 @@ function fixedConfig(plan:CompositionReviewPlan){
   const path=(value:unknown):value is string=>typeof value==='string'&&isAbsolute(value)&&resolve(value)===value;
   if(!['native_capture','fixture'].includes(config.executionKind??'native_capture')||!path(config.codexExecutable)||!path(plan.peer.executable)||
      config.codexExecutable===plan.peer.executable||!Array.isArray(config.disabledMcpServers)||!Array.isArray(config.allowedInstructionSources)||
-     !Number.isSafeInteger(config.timeoutMs)||config.timeoutMs<100||config.timeoutMs>600000||typeof config.scopeSource!=='string')
+     typeof config.scopeSource!=='string')
     throw new Error('formal_composition_review_configuration_invalid');
+  formalReviewWait(config);
   const billing=config.billing,age=Date.now()-Date.parse(billing?.observedAt);
-  if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||!Number.isFinite(age)||age< -60000||age>86400000)
+  if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||!Number.isFinite(age)||age< -60000||config.executionKind==='fixture'&&age>86400000)
     throw new Error('formal_billing_boundary_unavailable');
   assertFormalDeliveryFile({path:billing.evidence,sha256:billing.evidenceSha256});
   for(const ref of config.allowedInstructionSources)assertFormalDeliveryFile(ref);
@@ -126,7 +130,7 @@ function sameBasis(q:QueueStore,record:CompositionReviewRecord){
   return basis;
 }
 
-export async function readCompositionReviewOriginal(record:CompositionReviewRecord){
+async function readCompositionCapture(record:CompositionReviewRecord){
   let approval:IssueReviewApproval|undefined;
   const report=await readProjectIssueReview(record.directory,record.material,a=>{approval=a;},record.executionKind);
   if(report?.state!=='returned'||!approval||report.executionKind!==record.executionKind)return null;
@@ -139,12 +143,70 @@ export async function readCompositionReviewOriginal(record:CompositionReviewReco
   const result:CompositionReviewResult={approved:report.approved,originalsSha256:approval.sha256,
     materialSha256:reviews[0]!.report.reviewedInputSha256,reviews,
     ...(report.unresolvedFindings?{unresolvedFindings:report.unresolvedFindings}:{})};
-  return {result,assertOriginals:approval.assertCurrent};
+  // Keep the stored exchange digest unchanged. Derive the display history
+  // from the verified turn sequence, including legacy paged originals.
+  const a=report.correctness.reports,b=report.minimality.reports;
+  if(!a||!b)return null;
+  type Turn=NonNullable<CompositionReviewPartial['turns']>[number];
+  const turn=(seat:Turn['seat'],phase:Turn['phase'],report:FormalReview):Turn=>({
+    seat,phase,materialSha256:report.reviewedInputSha256,
+    review:{...reviews[seat==='correctness'?0:1]!,report,reportSha256:hash(canonical(report))}
+  });
+  const turns=[turn('correctness','initial',a[0]!),turn('impact','initial',b[0]!),
+    ...a.slice(1,-1).map(r=>turn('correctness','page',r)),...b.slice(1,-1).map(r=>turn('impact','page',r)),
+    turn('correctness','exchange',a.at(-1)!),turn('impact','exchange',b.at(-1)!)];
+  return {result,turns,assertOriginals:approval.assertCurrent};
+}
+
+// A new authorization or requirement packet leaves the tested subject intact.
+// Walk every predecessor, including stopped rounds, never just the latest PASS.
+async function priorCompositionBlockers(q:QueueStore,plan:CompositionReviewPlan){
+  const checks:Array<()=>void>=[],reports:{correctness:FormalReview[];impact:FormalReview[]}={correctness:[],impact:[]};
+  for(const {record,result,partial} of q.priorCompositionReviews(plan).reverse()){
+    if(result){
+      const original=await readCompositionCapture(record);
+      if(!original)throw new Error('formal_composition_review_originals_unavailable');
+      const {unresolvedFindings,...returned}=original.result;
+      if(canonical(result)!==canonical(original.result)&&(!unresolvedFindings||canonical(result)!==canonical({...returned,approved:true})))
+        throw new Error('formal_composition_review_original_changed');
+      checks.push(original.assertOriginals);
+      for(const turn of original.turns)reports[turn.seat].push(turn.review.report);
+    }else if(partial){
+      checks.push(()=>assertReviewCaptureFiles(record.directory,partial.files));
+      if(partial.turns)for(const turn of partial.turns)reports[turn.seat].push(turn.review.report);
+      else if(partial.review)reports.correctness.push(partial.review.report);
+    }
+  }
+  const blockers=(['correctness','impact'] as const).flatMap(seat=>reviewBlockers(reports[seat])
+    .map(f=>({...f,id:'previous:'+seat+':'+f.id})));
+  const assertCurrent=()=>{for(const check of checks)check();};
+  assertCurrent();
+  return {blockers,assertCurrent};
+}
+
+export async function readCompositionReviewOriginal(record:CompositionReviewRecord,q:QueueStore){
+  const original=await readCompositionCapture(record);
+  if(!original)return null;
+  const prior=await priorCompositionBlockers(q,record.plan),archived=original.result;
+  const assertOriginals=()=>{original.assertOriginals();prior.assertCurrent();};
+  // A previously recorded PASS without the inherited evidence stays readable
+  // as history but cannot authorize reception.
+  const supplied=record.material.orderedComposition?.priorBlockers??[];
+  if(canonical(supplied)!==canonical(prior.blockers)&&supplied.length)
+    throw new Error('formal_composition_review_original_changed');
+  const result=prior.blockers.length&&!supplied.length?{...archived,approved:false,
+    unresolvedFindings:[...archived.unresolvedFindings??[],...prior.blockers]}:archived;
+  return {result,archived,turns:original.turns,assertOriginals};
 }
 
 export async function checkOwnCompositionReview(q:QueueStore,record:CompositionReviewRecord,result:CompositionReviewResult){
+  return checkCompositionSources(q,record,result,await readCompositionReviewOriginal(record,q));
+}
+
+async function checkCompositionSources(q:QueueStore,record:CompositionReviewRecord,result:CompositionReviewResult,
+  original:Awaited<ReturnType<typeof readCompositionReviewOriginal>>){
   const basis=sameBasis(q,record),{plan}=record,checks:Array<()=>void>=[];
-  const live=await refreshSources(q,plan,basis,checks),original=await readCompositionReviewOriginal(record);
+  const live=await refreshSources(q,plan,basis,checks);
   if(!result.approved||canonical(live)!==canonical({issue:record.material.issue,members:record.material.orderedComposition?.sources})||
      !original||canonical(original.result)!==canonical(result))throw new Error('formal_composition_review_originals_unavailable');
   return ()=>{assertCompositionGit(basis.git,basis.composition);original.assertOriginals();for(const check of checks)check();};
@@ -162,8 +224,10 @@ export async function prepareCompositionReview(q:QueueStore,plan:CompositionRevi
   const {repository,B,targetRef,testedHead:H,testedTree:T}=basis.composition.subject;
   const originalBase=basis.actualMerge?.previousBase??B;
   const {inline,paged}=await formalCombinationEvidence(basis.git.objects,originalBase,B,H!,true);
+  const prior=await priorCompositionBlockers(q,plan);
   const base={work:basis.composition.sha256,repository,issue:live.issue,goal:owner.proposal.body.goals.join('\n'),head:H!,workflowRevision:plan.workflowRevision,
-    orderedComposition:{subject:basis.composition.subject,git:basis.git.proof,adoptedScope:{adoption:basis.scope,body:owner.proposal.body},sources:live.members}};
+    orderedComposition:{subject:basis.composition.subject,git:basis.git.proof,adoptedScope:{adoption:basis.scope,body:owner.proposal.body},sources:live.members,
+      ...(prior.blockers.length?{priorBlockers:prior.blockers}:{})}};
   const integration={previousWorkHead:B,originalBase,base:B,tree:T!,target:targetRef,registeredTests:basis.verification};
   const full={...base,integration:{...integration,...inline}};
   const material:ReviewMaterial=!paged.reviewPages.sources.some(file=>file.bytes>256*1024)&&Buffer.byteLength(canonical(full))<=1024*1024?
@@ -177,7 +241,7 @@ export async function prepareCompositionReview(q:QueueStore,plan:CompositionRevi
   const action:ActionRequest={schemaVersion:1,scopeId:scope.id,scopeVersion:scope.version,scopeBodySha256:scopeBodyHash(owner.proposal.body),
     repository,target:targetRef,action:'receive',item:plan.item,candidate:{H:c.H,B,subjectSha256:basis.actualMerge?null:plan.subjectSha256},paths:[],
     resourceRefs:plan.budgets.map(b=>b.resourceRef),formalWorkSha256:workSha256};
-  return {config,executionKind,basis,material,sourceSha256,memberWorkSha256,workSha256,workflowPackageSha256,executables,action};
+  return {config,executionKind,basis,material,sourceSha256,memberWorkSha256,workSha256,workflowPackageSha256,executables,action,assertPrior:prior.assertCurrent};
 }
 
 function withCompositionReviewLock<T>(q:QueueStore,packet:number,action:()=>Promise<T>){
@@ -223,7 +287,7 @@ async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewS
   if(!previous.holdsTarget&&(previous.unstarted||previous.partial))return publicCompositionReview(previous);
   if(!previous.holdsTarget&&previous.result&&!record.resources.length)return inspectCompositionReview(q,record.plan);
   return withProjectReviewLock(record.directory,async()=>{
-    const original=await readCompositionReviewOriginal(record);
+    const original=await readCompositionReviewOriginal(record,q);
     if(original){
       const {unresolvedFindings,...read}=original.result;
       // The existing event is immutable. Its archived result still suffices to
@@ -235,7 +299,6 @@ async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewS
     }
     if(previous.result)throw new Error('formal_composition_review_originals_unavailable');
     if(!previous.stopped){
-      if(record.plan.peer.tool!=='agy')return null;
       const recorded=await (async()=>{
         const integrationObjects=q.originalCompositionReviewGit(record);
         return readStoppedCompositionReview(record.directory,{material:record.material,peer:record.plan.peer,
@@ -302,7 +365,7 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     if(recovered)return recovered;
   }
   await gate?.refresh();
-  const {config,executionKind,basis,material,sourceSha256,memberWorkSha256,workSha256,workflowPackageSha256,executables,action}=await prepareCompositionReview(q,plan);
+  const {config,executionKind,basis,material,sourceSha256,memberWorkSha256,workSha256,workflowPackageSha256,executables,action,assertPrior}=await prepareCompositionReview(q,plan);
   gate?.checkBasis(basis);
   if(previous&&(previous.record.workSha256!==workSha256||previous.record.sourceSha256!==sourceSha256))
     throw new Error('formal_composition_review_original_is_fixed');
@@ -332,7 +395,7 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
   let sourceChecks:Array<()=>void>=[];
   const checkOriginal=()=>{
     gate?.admit();
-    fixedConfig(plan);
+    fixedConfig(plan);assertPrior();
     for(const executable of executables)assertExternalExecutable(executable);
     assertCompositionGit(basis.git,basis.composition);
     for(const check of sourceChecks)check();
@@ -344,6 +407,14 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     if(claimed.state!=='held')throw new Error('formal_composition_review_resource_unresolved');
   }
   let captureStarted=false;
+  let subscription:Awaited<ReturnType<typeof observeFormalSubscription>>|undefined;
+  const assertSubscription=()=>{
+    if(!subscription)throw Error('formal_billing_boundary_unavailable');
+    subscription.assertCurrent();
+    return subscription;
+  };
+  const executor:Parameters<typeof runProjectIssueReview>[3]={...config,verifySubscription:executionKind==='native_capture'?
+    (account,settings,usage)=>assertSubscription().verifyLive(account,settings,usage):undefined};
   const verify=async()=>{
     await gate?.refresh();
     if(q.compositionReviewState(plan.item,plan.packet)?.stopped)throw new Error('formal_composition_review_stopped_or_unresolved');
@@ -355,6 +426,16 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     if(canonical(await refreshSources(q,plan,latest,checks))!==canonical({issue:material.issue,members:material.orderedComposition!.sources}))
       throw new Error('formal_composition_review_requirements_changed');
     sourceChecks=checks;
+    if(executionKind==='native_capture'){
+      try{
+        if(!subscription||Date.now()>=subscription.renewAt){
+          subscription=await observeFormalSubscription(operation,{config,configRef:plan.config,directory:q.directory,workSha256,
+            candidate:{H:material.head,B:material.integration!.base,subjectSha256:plan.subjectSha256},
+            authorization:{receive:authorization}},()=>{admit();checkOriginal();});
+        }
+        assertSubscription();
+      }catch(error){admit();throw new SubscriptionInspectionError(error);}
+    }
     if(!captureStarted){q.beginCompositionReviewCapture(record);captureStarted=true;}
   };
   const admit=()=>{
@@ -362,18 +443,21 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     if(q.compositionReviewState(plan.item,plan.packet)?.stopped)throw new Error('formal_composition_review_stopped_or_unresolved');
   };
   try{
-    await runProjectIssueReview(record.directory,material,plan.peer,config,verify,admit,()=>{},()=>{},basis.git.objects,
-      (seat,effect)=>q.compositionReviewEffect(record,stores,observations,seat,checkOriginal,effect),
+    await runProjectIssueReview(record.directory,material,plan.peer,executor,verify,admit,()=>{},()=>{},basis.git.objects,
+      (seat,effect)=>q.compositionReviewEffect(record,stores,observations,seat,()=>{
+        checkOriginal();if(executionKind==='native_capture')assertSubscription();
+      },effect),
       config.executionKind==='fixture'&&plan.peer.tool!=='agy'?undefined:{objects:basis.git.objects},
       gate?.onNativeCommand?control=>gate.onNativeCommand!({operation,packet:plan.packet},control):undefined);
   }catch(error){
     const pending=q.compositionReviewState(plan.item,plan.packet);
-    const settled=plan.peer.tool==='agy'&&pending?.record.operation===operation&&!pending.stopped?
+    const refused=error instanceof Error&&error.message==='native_model_cyber_policy_refused';
+    const settled=(plan.peer.tool==='agy'||refused)&&pending?.record.operation===operation&&!pending.stopped?
       await recoverCompositionReview(q,pending):null;
     if(settled&&'holdsTarget' in settled&&!settled.holdsTarget)return settled;
     throw error;
   }
-  const original=await readCompositionReviewOriginal(record);
+  const original=await readCompositionReviewOriginal(record,q);
   if(!original)throw new Error('formal_composition_review_originals_unavailable');
   const returned=q.finishCompositionReview(record,original.result,original.assertOriginals);
   await settleCompositionReview(q,returned,original.assertOriginals);
@@ -381,15 +465,28 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
 }
 
 export async function inspectCompositionReview(q:QueueStore,plan:CompositionReviewPlan){
-  const saved=q.compositionReviewState(plan.item,plan.packet),result=publicCompositionReview(saved);
-  if(!saved?.result?.approved||saved.stopped)return result;
+  const saved=q.compositionReviewState(plan.item,plan.packet),archived=publicCompositionReview(saved);
+  if(!saved?.result)return archived;
+  let turns:CompositionReviewPartial['turns'];
   try{
+    const original=await readCompositionReviewOriginal(saved.record,q);
+    if(!original||canonical(original.archived)!==canonical(saved.result))
+      throw new Error('formal_composition_review_originals_unavailable');
+    original.assertOriginals();
+    turns=original.turns;
+    if(!saved.result.approved||saved.stopped)return {...archived,turns};
+    if(!original.result.approved)return {...archived,turns,state:'needs_evidence',current:false,
+      heldFindings:original.result.unresolvedFindings,reason:'formal_composition_review_prior_blockers'};
     const current=q.formalReceptionReview(plan.item,plan.packet,saved.record.executionKind);
     if(!current||!('own' in current))throw new Error('formal_composition_review_originals_unavailable');
-    const assertCurrent=await checkOwnCompositionReview(q,saved.record,saved.result);
+    const assertCurrent=await checkCompositionSources(q,saved.record,saved.result,original);
     assertCurrent();
-    return {...result,current:true};
-  }catch(error){return {...result,state:'historical',current:false,reason:error instanceof Error?error.message:'formal_composition_review_originals_unavailable'};}
+    return {...archived,turns,current:true};
+  }catch(error){
+    if(!saved.result.approved||saved.stopped)return archived;
+    return {...archived,...(turns?{turns}:{}),state:'historical',current:false,
+      reason:error instanceof Error?error.message:'formal_composition_review_originals_unavailable'};
+  }
 }
 
 export function publicCompositionReview(state:import('./composition-review-contract.js').CompositionReviewState|null){

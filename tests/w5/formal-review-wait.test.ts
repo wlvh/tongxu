@@ -22,6 +22,15 @@ test('a completed command near minute 15 counts for the same thread and turn, un
   assert.throws(()=>check(false,1790000),/executor_wait_timeout/);
 });
 
+test('command output renews only the running thread and turn with nonempty deltas',()=>{
+  const source={threadId:'current',turnId:'review'},events:any[]=[];
+  const check=reviewProgress(events,source,1000,0);
+  const output=(extra:object)=>events.push({method:'item/commandExecution/outputDelta',params:{...source,itemId:'check',delta:'running',...extra}});
+  for(let now=500;now<=3000;now+=500){output({});check(false,now);}
+  output({turnId:'other'});output({threadId:'other'});output({delta:''});output({itemId:null});
+  assert.throws(()=>check(false,4000),/executor_wait_timeout/);
+});
+
 test('the second seat accounts for permission waits, tool progress and real stalls separately',()=>{
   const events:any[]=[],check=reviewProgress(events,{sessionId:'second'},5000,0);
   check(true,20000);

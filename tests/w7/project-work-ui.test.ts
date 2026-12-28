@@ -865,3 +865,105 @@ test('each member sees the current shared attempt alongside older deliveries wit
    assert.doesNotMatch(text,/共同组合成果/);assert.equal(p.fetchCalls.length,0);
  }
 });
+
+test('a selected active work refreshes detail even if its list timestamp and execution summary did not change',async()=>{
+  const p=await workPage(),active={...list,works:[{...summary,active:true}]};
+  p.run("render=()=>{};projectWorkData().selected="+JSON.stringify(summary.id));
+  for(const index of [0,2]){
+    const poll=p.run('loadProjectWorks()');
+    respond(p,index,active);await flush();
+    assert.equal(p.fetchCalls[index+1]!.path,'/api/project-work/'+summary.id);
+    respond(p,index+1,{...detail,draft:{...detail.draft,goal:'observed '+index}});
+    await poll;
+    assert.equal(p.run('projectWorkData().detail.draft.goal'),'observed '+index);
+  }
+  const settled=p.run('loadProjectWorks()');respond(p,4,list);await settled;
+  assert.equal(p.fetchCalls.length,5);
+  assert.ok(p.fetchCalls.every(call=>call.options.method!=='POST'));
+});
+
+test('review details retain every intermediate page with its findings, evidence, gaps and questions in order',async()=>{
+  const p=await workPage(),initial={report:'First review'},exchanged={report:'Exchanged review',verdict:'NEEDS_EVIDENCE'};
+  const pages=[1,2].map(index=>({report:'Additional text '+index,ownerQuestions:['Question '+index],coverageGaps:['Gap '+index],
+    findings:[{id:'R'+index,priority:1,description:'Finding '+index,evidence:['Proof '+index]}]}));
+  const seat={initial,exchanged,reports:[initial,...pages,exchanged]};
+  const panel=p.run("projectWorkReviewReport('OpenAI',"+JSON.stringify(seat)+')');
+  const text=bodyText(panel);
+  assert.match(text,/First review[\s\S]*Additional text 1[\s\S]*Additional text 2[\s\S]*Exchanged review/);
+  for(const i of [1,2]){
+    const block=panel.children.find((n:any)=>n.children?.[0]?.textContent==='补读 '+i);
+    assert.ok(block);
+    for(const field of ['Additional text','Finding','Proof','Gap','Question'])assert.ok(bodyText(block).includes(field+' '+i));
+    assert.ok(!bodyText(block).includes('Question '+(3-i)));
+  }
+  assert.equal(p.fetchCalls.length,0);
+});
+
+test('stopping an Issue draft and sealing its existing result act on the original request and goal only',async()=>{
+  const p=await workPage(),requestId=summary.id,goal='saved draft goal';
+  const render=(state:string,extra:object={})=>p.run('Object.assign(projectWorkData(),'+JSON.stringify({
+    works:[],issueProposal:{requestId,goal,state,title:'Existing title',body:'Existing body',...extra}})+
+    ");view='project-work';renderProjectWork();render=()=>{};");
+  render('running');
+  const root=p.nodes.get('content');
+  assert.equal(p.fetchCalls.length,0);
+  const stop=find(root,'停止拟定这份草案').onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+requestId+'/stop-draft');
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{});
+  respond(p,0,{stopped:true});await flush();respond(p,1,{works:[],issueProposal:{state:'stopped',requestId,goal}});await stop;
+  p.run('renderProjectWork()');
+  assert.match(bodyText(root),/已停止后续拟定，原草案请求和已发出的输入保留/);
+  assert.equal(find(root,'停止拟定这份草案'),undefined);
+  render('ready',{needsSeal:true});
+  assert.equal(find(root,'在 GitHub 打开待提交的 Issue'),undefined);
+  const editor=p.nodes.get('work-issue-proposal-goal')!;editor.value='unsubmitted edit';editor.oninput();
+  const seal=find(root,'核对并登记已有草案，不重新拟定').onclick();
+  assert.equal(p.fetchCalls[2]!.path,'/api/project-work/draft-issue');
+  assert.deepEqual(JSON.parse(p.fetchCalls[2]!.options.body),{requestId,goal,sealOnly:true});
+  respond(p,2,{error:'project_issue_proposal_association_changed'},503);await seal;
+  render('ready',{needsSeal:false});
+  assert.ok(find(root,'在 GitHub 打开待提交的 Issue'));
+  assert.equal(p.fetchCalls.filter(call=>call.options.method==='POST').length,2);
+});
+
+test('an interrupted retained restart uses the original Codex intent throughout recovery and successor start',async()=>{
+  const p=await workPage(),restart={predecessor:{version:1,resumeNative:true,project:{}},successor:{version:2}};
+  const draft={...detail.draft,version:1,stage:'execution',restart,projectDevelopment:true,catalog:{path:'fixture'}};
+  const execution={reason:'executor_wait_timeout',phase:'active_or_unknown',nativeExecution:true,failureKind:'ended_native_implementation_timeout'};
+  p.run('const implementationReason=value=>value;Object.assign(projectWorkData(),'+JSON.stringify({
+    selected:summary.id,works:[{...summary,execution}],detail:{draft}})+");view='project-work';renderProjectWork();render=()=>{};");
+  const root=p.nodes.get('content');
+  assert.doesNotMatch(bodyText(root),/不迁移旧改动|从原起点重做一次/);
+  assert.equal(find(root,'保留改动并继续原 Codex 会话'),undefined);
+  assert.equal(p.fetchCalls.length,0);
+  const resume=find(root,'继续结清原失败，保留改动并继续原 Codex 会话').onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+summary.id+'/restart-failure');
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{resumeNative:true});
+  respond(p,0,{error:'project_work_restart_project_authorization_changed'},503);await resume;
+  const proposal={goal:'same goal',acceptance:[],allowedPaths:[],protectedPaths:[],questions:[],
+    validation:{description:'fixed',script:'test'},report:'old proposal'};
+  const next={...draft,version:2,catalog:undefined,stage:'prepared',preparation:{proposal,proposalDigest:'original'}};
+  const title='使用原项目授权保留改动并继续原 Codex 会话';
+  p.run('projectWorkData().detail='+JSON.stringify({draft:next})+';projectWorkData().works[0].execution=null;renderProjectWork();');
+  assert.equal(find(root,title),undefined);
+  p.run('projectWorkData().detail.draft.currentCheck={};renderProjectWork();');
+  const start=find(root,title).onclick();
+  assert.deepEqual(JSON.parse(p.fetchCalls[1]!.options.body),{version:2,proposalSha256:'original',projectDevelopment:true});
+  respond(p,1,{error:'project_work_restart_project_authorization_changed'},503);await start;
+});
+
+test('a historical failed joint verification is read on the original member, distinct from current delivery',async()=>{
+  const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),target='main',requestId='shared-failed';
+  const receipt={requestId,conversationId:summary.conversationId,history:[{H,B,target,passed:false}],validation:{state:'not_started'}};
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,detail:{...detail,sharedRequests:[receipt]},works:[summary]})+
+    ");view='project-work';renderProjectWork();");
+  const root=p.nodes.get('content');
+  assert.equal(find(root,'核对历史成果 '+H),undefined);assert.equal(p.fetchCalls.length,0);
+  const open=find(root,'核对历史验证失败 '+H).onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+summary.id+'/shared-history/'+requestId+'/'+H);
+  assert.notEqual(p.fetchCalls[0]!.options.method,'POST');
+  respond(p,0,{H,B,target,T:'c'.repeat(40),criteria:{testPlanSha256:'d'.repeat(64)},
+    validation:{passed:false,tools:[{id:'scenario-a',status:'failed'},{id:'scenario-b',status:'passed'}]}});await open;
+  assert.match(bodyText(root),/历史验证失败 · scenario-a failed，scenario-b passed/);
+  assert.match(bodyText(root),/当前组合尚未验证/);assert.doesNotMatch(bodyText(root),/当前共同验证已通过/);
+});

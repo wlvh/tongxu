@@ -1987,6 +1987,58 @@ test('an explicit Google refusal closes its original composition and settles the
   await loop.drain();
 });
 
+test('a composition refusal by the primary settles once and never dispatches its peer',realCompositionDocker,async t=>{
+  const x=await ownCompositionReviewFixture(t,true),{f,group}=x;
+  const exe=f.delivery.n.config.codexExecutable;
+  await writeFile(exe,(await readFile(exe,'utf8')).replace('const finish=(report)=>{',`const finish=(report)=>{
+    emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'failed',items:[],
+      error:{codexErrorInfo:'cyberPolicy',message:'Explicit composition refusal'}}}});return;`));
+  await x.authorize();const loop=await x.refresh();
+  const ended=await x.run('review');
+  assert.equal(ended.state,'needs_evidence');
+  assert.equal(ended.holdsTarget,false);assert.equal(ended.result,null);
+  assert.equal(ended.partialReview,undefined);
+  assert.equal(ended.partialUnjudged.seat,'correctness');
+  assert.equal(ended.partialUnjudged.refusal,'Explicit composition refusal');
+  assert.deepEqual(await x.run('review'),ended);
+  const report=await QueueStore.observeCompositionReview(f.delivery.store,group.item,ended.operation);
+  assert.ok('originalsVerified' in report&&report.originalsVerified);
+  assert.equal(report.partialUnjudged?.refusal,'Explicit composition refusal');
+  assert.equal(x.resource!.state().settlements.length,1);
+  await loop.drain();
+  await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  assert.deepEqual(await x.modelInputs(),{correctness:1,impact:0,receiver:0});
+});
+
+test('changing the review packet by retry keeps same-subject P1s open at reception',realCompositionDocker,async t=>{
+  const x=await ownCompositionReviewFixture(t,false,'normal',undefined,true,true),{f,group,peer}=x;
+  const {prepareCompositionReviewAction}=await import('../../src/composition-review.js');
+  await x.authorize();const loop=await x.refresh();
+  const first=await x.run('review');
+  assert.equal(first.state,'needs_evidence');
+  const report=await QueueStore.observeCompositionReview(f.delivery.store,group.item,first.operation);
+  assert.ok('turns' in report&&report.turns?.some(turn=>turn.phase==='page'));
+  assert.deepEqual(report.turns?.map(turn=>turn.review.reportSha256),first.turns.map((turn:any)=>turn.review.reportSha256));
+  const {authorization,...plan}=x.plan;
+  const code=await readFile(peer.binary,'utf8');
+  await writeFile(peer.binary,code.replaceAll('envelope.peer===null?', 'false?'));
+  const next=await prepareCompositionReviewAction(f.delivery.q,plan,true);
+  assert.notEqual(next.plan.packet,group.packetId);
+  assert.equal(next.plan.subjectSha256,plan.subjectSha256);
+  assert.ok(next.material.orderedComposition?.priorBlockers?.some(f=>f.id.endsWith('missing-interface')));
+  const grant=await f.delivery.owner.adopt({kind:'confirm_action',adoption:f.delivery.owner.scope.sha,performerRole:'background',
+    request:next.action,expiresAt:new Date(Date.now()+3600000).toISOString()});
+  assert.notEqual(grant.sha,authorization);
+  const retried=await x.run('review',{...next.plan,authorization:grant.sha});
+  assert.equal(retried.state,'needs_evidence');
+  assert.equal(retried.result.approved,false);
+  assert.ok(retried.result.reviews.every((seat:any)=>seat.report.verdict==='PASS'));
+  assert.ok(retried.result.unresolvedFindings.some((f:any)=>f.id.endsWith('missing-interface')));
+  assert.throws(()=>f.delivery.q.formalReceptionReview(group.item,next.plan.packet,'fixture'),/formal_delivery_composition_review_required/);
+  await loop.drain();
+  assert.equal(await f.delivery.count(),0);
+});
+
 // Use the real composition, both wire captures and the receiver admission
 // check. Only the reviewers and the receiving program are protocol fixtures.
 for(const mode of ['p1','paged-p1','gap','paged-gap','paged-early-gap','owner-question','supplied-source','paged-supplied-source','bad-source'] as const)

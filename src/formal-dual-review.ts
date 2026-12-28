@@ -225,8 +225,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const actualWire=followup?primaryWire(followup):wireInput;
     if(followup&&continuation)
       host.pageContinuation=await confirmPageContinuation(continuation,laneDirectory('correctness'),hash(actualWire));
-    const report=await gpt.turn(followup??logicalInput,candidate,schema,captureBudget);
-    checkVerification?.(report);
+    const report=await gpt.turn(followup??logicalInput,candidate,schema,captureBudget,checkVerification);
     lastCorrectness=report;
     completedStage=key(name);
     const requireRetentionRoom=()=>{
@@ -597,7 +596,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(first.sessionId!==exchangedCorrectness.sessionId||second.sessionId!==exchangedImpact.sessionId)throw new Error('formal_original_reviewer_context_changed');
     const reviews=[keep(correctnessReports,parseReview(exchangedCorrectness.report)),keep(impactReports,parseReview(exchangedImpact.report))];
     const verdicts={review:reviews[0],peerReview:reviews[1],reviewKey:key('correctness-exchange'),peerReviewKey:key('impact-exchange'),...(material.reviewPages?{verifiedPageQueue:host.request.pageQueue??2}:{})};
-    const {hold,batch}=dualReviewDecision(host.request,correctnessReports,impactReports);
+    const {hold,batch}=dualReviewDecision(host.request,correctnessReports,impactReports,
+      host.round===host.request.round?undefined:{round:host.round,stages:host.q.formalReviews().state(host.operation).stages});
     if(hold)return await finish(hold,verdicts);
     if(!batch)return await finish(reviews.every(r=>r.verdict==='PASS')?'pass':'needs_evidence',verdicts);
     const previousStage=host.q.formalReviews().state(host.operation).stages.find((s:ReturnType<FormalReviews['stage']>)=>s.stage.key===key('fact-0'));

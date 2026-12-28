@@ -188,7 +188,7 @@ export class FormalReviews{
       return ['initial',...Array.from({length:n},(_,i)=>'material-'+(i+1)),'exchange'].map(suffix=>
         validateFormalReview(get(lane+'-'+suffix,lane==='impact'),f.request.candidate.H,f.request.material.sha256));
     };
-    const {batch}=dualReviewDecision(f.request,series('correctness'),series('impact'));
+    const {batch}=dualReviewDecision(f.request,series('correctness'),series('impact'),{round:this.executionRound(f),stages});
     if(!batch)throw new Error('formal_repair_scope_unverified');
     const {fact,peer,lastKey}=replayVerification(batch,f.request.focusedVerification===true,rounds,get);
     return {basis:verifiedRepairBasis(batch,fact,peer),fact,peer,lastKey:prefix+lastKey};
@@ -199,12 +199,12 @@ export class FormalReviews{
   checkedRepairDecision(id:string){
     const f=this.fixed(id),prefix='round-'+this.executionRound(f)+'/';
     if(!f.request.workflowReview)return undefined;
-    const rows=f.events.filter(e=>e.kind==='formal_review_stage_prepared'&&e.data.stage.key.startsWith(prefix))
-      .map(e=>this.stage(id,e.data.stage.key));
+    const stages=f.events.filter(e=>e.kind==='formal_review_stage_prepared').map(e=>this.stage(id,e.data.stage.key));
+    const rows=stages.filter(s=>s.stage.key.startsWith(prefix));
     const rounds=rows.filter(s=>/^fact-[1-3]$/.test(s.stage.key.slice(prefix.length))).length;
     const plan=rows.find(s=>s.stage.key===prefix+'repair-scope');
     if(!plan&&!f.events.some(e=>e.kind==='formal_review_verified_repair_opened'))return undefined;
-    const {basis,fact,peer}=this.verifiedBasis(f,rows,rounds);
+    const {basis,fact,peer}=this.verifiedBasis(f,stages,rounds);
     const original=rows.find(s=>s.stage.key===prefix+'correctness-initial')!.returned!.proof.native;
     if(!plan?.returned||!plan.dispatched||plan.returned.proof.native.sessionId!==original.sessionId||
        plan.returned.proof.native.threadId!==original.threadId||
@@ -580,8 +580,13 @@ export class FormalReviews{
   requests(item:string){return (this.db.prepare("SELECT object FROM events WHERE kind='formal_review_registered' AND json_extract(data,'$.value.item')=? ORDER BY id").all(item) as Row[]).map(e=>this.state(e.object));}
   currentSource(item:string){return this.source(item);}
   reviewMaterialStatus(id:string):FormalReviewMaterialStatus{
-    const {registration}=this.fixed(id);
-    try{return materialStatus(registration,this.source(registration.item));}
+    const {registration,request}=this.fixed(id);
+    try{
+      const {item,scope}=registration;
+      const adoption=this.recordedRequirements(request,scope);
+      if(this.authority.forScope(scope.id,{item,target:request.candidate.target}).currentAdoption!==adoption)return 'historical';
+      return materialStatus(registration,this.source(item));
+    }
     catch{return 'unknown';}
   }
   private deliveryRegistration(candidate:Pick<Candidate,'repository'|'pr'>,scopeId:string|null,onlyDual=false){
@@ -947,7 +952,7 @@ export class FormalReviews{
           return validateFormalReview(seat==='impact'?s.returned.result.report:s.returned.result,s.stage.candidate.H,s.stage.materialSha256);
         });
       };
-      const {hold,batch}=dualReviewDecision(f.request,reports('correctness'),reports('impact'));
+      const {hold,batch}=dualReviewDecision(f.request,reports('correctness'),reports('impact'),{round:this.executionRound(f),stages});
       if(hold)return false;
       if(!batch)return result.reviewKey===prefix+'correctness-exchange'&&result.peerReviewKey===prefix+'impact-exchange';
       const rounds=result.exchangeRounds;

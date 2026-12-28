@@ -254,18 +254,77 @@ test('formal returned review preserves the original unsettled claim after a prov
   }finally{await cold.drain();}
 });
 
-if(process.env.TONGXU_TEST_DOCKER_CONFIG){
-  async function fixtureVerifier(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,
-    docker:Awaited<ReturnType<typeof dockerProtocolFixture>>,read=async()=>f.live){
-    const plan=canonical({schemaVersion:2,executor:docker.config,tools:[{id:'fixture-node-tests',argv:[docker.config.node,'--test','test.mjs'],timeoutMs:10000}]});
-    await writeFile(f.entry.repair.testPlan,plan);
-    f.entry.repair.testPlanSha256=hash(plan);
-    const catalog=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[f.entry]});
-    await writeFile(f.catalog,catalog);
-    f.controls=await FormalReviewControls.load(f.catalog,hash(catalog),f.sources,undefined,read);
-    t.after(()=>f.controls.drain());
-  }
+async function fixtureVerifier(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,
+  docker:Awaited<ReturnType<typeof dockerProtocolFixture>>,read=async()=>f.live){
+  const plan=canonical({schemaVersion:2,executor:docker.config,tools:[{id:'fixture-node-tests',argv:[docker.config.node,'--test','test.mjs'],timeoutMs:10000}]});
+  await writeFile(f.entry.repair.testPlan,plan);
+  f.entry.repair.testPlanSha256=hash(plan);
+  const catalog=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[f.entry]});
+  await writeFile(f.catalog,catalog);
+  f.controls=await FormalReviewControls.load(f.catalog,hash(catalog),f.sources,undefined,read);
+  t.after(()=>f.controls.drain());
+}
 
+
+test('candidate verification inherits the renewed parent grant and retries only a proved failed Docker observation',async t=>{
+  const docker=await dockerProtocolFixture(t);
+  let renewed='';
+  const {f,first}=await publishedFixture(t,false,async fixture=>{
+    const old=fixture.entry.authorization.test;
+    const proposal=fixture.owner.a.inspectRecordedDecision(old).proposal;
+    assert.equal(proposal.kind,'delegate');
+    renewed=(await fixture.owner.adopt({...proposal,expiresAt:new Date(Date.now()+7200000).toISOString()})).sha;
+    await fixture.owner.adopt({kind:'revoke',decision:old});
+    await fixtureVerifier(t,fixture,docker);
+  });
+  const records=f.q.formalReviews(),parent=records.state(first.operation),entry=f.entry.id+':candidate-material';
+  assert.notEqual(renewed,f.entry.authorization.test);
+  assert.equal(parent.request.authorization.test,renewed);
+  const inputs=await f.calls(),previous=(await docker.read()).calls.length;
+  await docker.set({observeUnavailable:true});
+  await assert.rejects(f.controls.advance(),/formal_next_verifier_not_started/);
+  assert.deepEqual(records.forEntry(entry),[]);
+  const [blocked]=records.progressHistory(first.operation,'candidate_preparation_blocked');
+  assert.equal(blocked.verifierOperation,null);
+  const runtime=join(blocked.directory,'docker-runtime'),report=join(blocked.directory,'verification.json');
+  assert.equal(existsSync(join(runtime,'probe')),false);
+  const calls=(await readdir(runtime)).filter(name=>name.startsWith('call-')).map(name=>join(runtime,name));
+  assert.equal(calls.length,2);
+  const originals=new Map<string,Buffer>();
+  for(const path of [report,...calls])originals.set(path,await readFile(path));
+  const info=calls.find(path=>JSON.parse(originals.get(path)!.toString()).exit===7)!;
+  const original=originals.get(info)!,failure=JSON.parse(original.toString());
+  assert.deepEqual(failure.argv.slice(-3),['info','--format','{{json .}}']);
+  assert.deepEqual((await docker.read()).calls.slice(previous).map((args:string[])=>args[0]).sort(),['image','info']);
+  await docker.set({observeUnavailable:false});
+  const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live);
+  t.after(()=>cold.drain());
+  await cold.advance(false);
+  assert.equal(records.state(first.operation).detail.reason,'formal_next_verifier_preparation_requires_original_inspection');
+  for(const change of [{exit:null},{exit:0},{finishedAt:null},{argv:[...failure.argv.slice(0,4),'start','unverified']}]){
+    await writeFile(info,canonical({...failure,...change}));
+    await assert.rejects(cold.advance(),/formal_original_next_verifier_unknown/);
+    assert.deepEqual(records.forEntry(entry),[]);
+  }
+  await writeFile(info,original);
+  assert.equal((await docker.read()).calls.length,previous+2);
+  assert.deepEqual(await f.calls(),inputs);
+  await cold.advance();
+  const child=(await cold.state())[0]!.requests.find(row=>row.round===2);
+  assert.ok(child);
+  assert.equal((await ended({...f,controls:cold},child.operation)).phase,'pass');
+  const candidates=records.forEntry(entry);
+  assert.equal(candidates.length,1);
+  const verifier=candidates[0]!;
+  assert.equal(verifier.request.previousOperation,first.operation);
+  assert.equal(verifier.request.authorization.test,renewed);
+  assert.equal(verifier.stages[0].stage.authorization,renewed);
+  assert.equal(records.progressHistory(first.operation,'candidate_preparation_not_started').length,1);
+  assert.equal((await f.calls()).length,inputs.length+1);
+  for(const [path,bytes] of originals)assert.deepEqual(await readFile(path),bytes);
+});
+
+if(process.env.TONGXU_TEST_DOCKER_CONFIG){
   for(const boundary of ['repeated-failure','saved-link','attempt-missing'] as const)test('published verifier resumes parent preparation '+boundary,async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
     const docker=await dockerProtocolFixture(t,host.endpoint,true);
@@ -1117,7 +1176,7 @@ test('explicit formal W1 retry preserves the failed round and admits only the sa
  const testPlanSha256=hash(planBytes);
  const issue={number:72,body:'original requirements',url:`https://github.com/${repository}/issues/72`};
  const previous={operation:randomUUID(),item:'parent',terminal:{result:{fix:{H1:H,workspace}}},
-   request:{directory:recorded,candidate:{B,target},project:{testPlanSha256},material:{issue}}};
+   request:{directory:recorded,candidate:{B,target},project:{testPlanSha256},authorization:{test:hash('fixed fixture grant')},material:{issue}}};
  const entry={id:'entry',issue:{number:72},repair:{testPlan:plan,testPlanSha256}};
  const live={candidate,issue,observation:{}};
  let verifiers:any[]=[],attempts=0;

@@ -1,10 +1,10 @@
 import {implementationFileBytes} from './implementation-capture.js';
 import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {verifyImplementationEdits} from './implementation-edits.js';
-import {readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel} from './implementation-ai.js';
+import {readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel,supplementOwnerDecision} from './implementation-ai.js';
 import {endedNativeTimeout,readEndedHostReport,isEndedHostFailure} from './implementation-readonly-failure.js';
 import {assertFirstInputHistory} from './implementation-first-send.js';
-import {validationResultCapture,readRecordedValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,verifyValidationFiles} from './implementation-validation.js';
+import {checkRecordedSupplementSetups,validationResultCapture,readRecordedValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,verifyValidationFiles} from './implementation-validation.js';
 import {assertUnselectedGitUnchanged} from './repair-workspace.js';
 import {lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
@@ -56,15 +56,16 @@ export function implementationFormalCriteria(request:ImplementationRequest,task:
 async function verifySupplementRecovery(state:Row){
  const recovery=state.result.supplementRecovery,prepared=state.supplementRecovery;
  const proof=prepared?.proof,record=proof?.record,capture=recovery.capture;
- if(state.phase!=='returned'||!['completed','failed','no_change'].includes(state.result.status)||!state.result.nativeSessionResumed||
+ if(state.phase!=='returned'||!state.result.nativeSessionResumed||
+    !['completed','failed','no_change'].includes(state.result.status)&&!supplementOwnerDecision(state.result,record?.initialTreeSha256)||
     state.result.status==='no_change'&&state.result.coveringCandidate!==state.H0||
     !record||record.failureKind!==endedNativeTimeout||hash(canonical(proof))!==recovery.proofSha256||
     record.operationRoot!==state.plan.operationRoot||record.operation!==state.operation||
     record.requestSha256!==state.requestSha256||record.planSha256!==state.plan.sha256||
     record.sessionId!==state.result.sessionId||recovery.sessionId!==record.sessionId||
-    canonical(recovery)!==canonical(prepared.ref)||!capture?.sameSupplement||
+    prepared.ref.nativeDirectory!==join(record.operationRoot,'supplement-recovery','native')||!capture?.sameSupplement||
     capture.directory!==record.nativeDirectory||capture.history!==record.history||
-    recovery.nativeDirectory!==join(record.operationRoot,'supplement-recovery','native'))
+    canonical(recovery)!==canonical(checkRecordedSupplementSetups(prepared.ref,prepared.setupDigests??[])))
    throw new Error('implementation_supplement_recovery_binding_changed');
  const files:Record<string,string>={};
  for(const directory of [capture.directory,capture.history]){
@@ -133,7 +134,7 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
       baseline.callId!==state.result.baselineFailure.callId||canonical(baseline.result)!==canonical(state.result.baselineFailure.tests))
      throw new Error('implementation_validation_capture_changed');
   }
-  if(recovery){
+  if(recovery&&state.result.status!=='owner_decision_required'){
    const post=join(root,'supplement-recovery','post-repair');
    const prior=state.supplementRecovery.proof.record.testToolResults?.at(-1);
    if(state.result.treeSha256!==state.result.tests?.candidateTreeSha256||

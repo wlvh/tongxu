@@ -7,7 +7,7 @@ import {hash} from './snapshot.js';
 import {regular} from './repair-workspace.js';
 import {exactKeys,isAuthorityDigest,scopeBodyHash,type ActionRequest} from './authority-contract.js';
 import {messageId,messagePath} from './message-contract.js';
-import {freezeReceiverWorkflow,parseReceiverPlan,runReception,reconcileReception,type ReceiverPlan} from './receiver.js';
+import {freezeReceiverWorkflow,parseReceiverPlan,runReception,reconcileReception,receiverRefusal,type ReceiverPlan} from './receiver.js';
 import {checkFormalReception} from './formal-delivery.js';
 import {assertFormalDeliveryFile} from './formal-delivery-context.js';
 import {compositionReviewProposalPrefix,controlCompositionReview,stopOriginalCompositionReview,validateCompositionReviewProfile,type CompositionReviewAction,type CompositionReviewProfile} from './composition-review-controls.js';
@@ -89,9 +89,12 @@ export class ReceptionControls{
   async state(){return Promise.all(this.entries.map(async f=>{
     try{const ids=[f.source.item],snapshot=await QueueStore.observe(f.source.store,ids,[],[],ids),item=snapshot.items[0];if(!item)throw new Error('reception_source_not_found');
       const operation=snapshot.operations.filter((o:Row)=>o.item===f.source.item&&o.packet===item.currentPacket).at(-1),receiver=operation?.result?.receiver;
+      const refusal=(receiver?.phase==='dispatch_registered'||receiver?.phase==='closed_unresolved'&&!receiver.invalidResult)&&
+        !this.active.has(f.entry.id)?
+        await receiverRefusal(f.source.store,operation.id).catch(()=>null):null;
       const review=f.entry.compositionReview&&(item.summary.composition||item.summary.actualMerge)?await this.reviewState(f.source,f.entry.id,item.currentPacket):undefined;
       const template=f.receiver&&(f.receiver.plan??=await receiverTemplate(f.receiver.settings.template,f.source));
-      return {id:f.entry.id,source:f.source.id,available:true,investmentStopped:snapshot.controls.some((c:Row)=>c.scope===item.context.scope.id&&c.kind==='investment'&&c.stopped),executionKind:template?.executionKind,packet:item.currentPacket,candidate:item.candidate,eventSource:item.eventSource,phase:receiver?.phase??'not_started',operation:operation?.id??null,currentMaterialMatches:receiver?.currentMaterialMatches??null,verdict:receiver?.judgment?.verdict??null,controllerActive:this.active.has(f.entry.id),problem:this.problems.get(f.entry.id)??null,...(f.receiver?{}:{receiverEnabled:false}),...(review?{review}:{})};
+      return {id:f.entry.id,source:f.source.id,available:true,investmentStopped:snapshot.controls.some((c:Row)=>c.scope===item.context.scope.id&&c.kind==='investment'&&c.stopped),executionKind:template?.executionKind,packet:item.currentPacket,candidate:item.candidate,eventSource:item.eventSource,phase:receiver?.phase??'not_started',operation:operation?.id??null,currentMaterialMatches:receiver?.currentMaterialMatches??null,verdict:receiver?.judgment?.verdict??null,controllerActive:this.active.has(f.entry.id),problem:this.problems.get(f.entry.id)??null,...(f.receiver?{}:{receiverEnabled:false}),...(refusal?{refusal}:{}),...(review?{review}:{})};
     }catch(error){return {id:f.entry.id,source:f.source.id,available:false,problem:error instanceof Error?error.message:'reception_unavailable',controllerActive:this.active.has(f.entry.id),...(f.receiver?{}:{receiverEnabled:false})};}
   }));}
   private async reviewState(source:Source,id:string,packet:number){

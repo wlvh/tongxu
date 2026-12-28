@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir,cp} from 'node:fs/promises';
 import {join,basename} from 'node:path';
+import {nativePlan} from './receiver-native-fixture.js';
+import {setup} from './receiver-fixture.js';
 import {publicationFixture} from './publication-fixture.js';
 import {messageFixture} from '../w6/message-fixture.js';
 import {publication} from '../../src/publisher.js';
@@ -19,8 +21,9 @@ import {messageAuthority} from '../w6/message-authority-fixture.js';
 import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
 const raw=(v:unknown)=>Buffer.from(canonical(v));
 
-async function fixture(t:test.TestContext,remote='normal',message='complete',owner=true,receiver='return',native=false,runOriginal=true){
-  const hooks:Array<()=>unknown>=[],owned={after:(f:()=>unknown)=>hooks.push(f)} as unknown as test.TestContext,f=await publicationFixture(owned,remote,receiver),m=await messageFixture(owned,message,native);
+async function fixture(t:test.TestContext,remote='normal',message='complete',owner=true,receiver='return',native=false,runOriginal=true,nativeReception=false){
+  const hooks:Array<()=>unknown>=[],owned={after:(f:()=>unknown)=>hooks.push(f)} as unknown as test.TestContext,f=await publicationFixture(owned,remote,receiver,
+    nativeReception?async t=>{const local=await setup(t,receiver);return {...local,plan:await nativePlan(local.plan)};}:undefined),m=await messageFixture(owned,message,native);
   t.after(async()=>{f.q.close();m.q.close();const parent=process.env.TONGXU_PUBLICATION_TEST_EVIDENCE;if(parent){await mkdir(parent,{recursive:true});for(const p of [f.root,m.root])await cp(p,join(parent,basename(p)),{recursive:true});}for(const h of hooks.reverse())try{await h();}catch{}});
   await taskMain(['enable','--store',f.store]);await taskMain(['enable-links','--store',f.store]);const item=f.q.status().items.find((i:any)=>i.id===f.item),definition=parseDevelopmentTask(raw({schemaVersion:1,kind:'tongxu-development-task',id:'original-publication-task',repository:'fixture/reception',title:'原候选负责人',goal:'接收准确正式退回报告',acceptance:['完整原文、原责任和真实回复对应'],source:'Explicit local fixture only',issue:null,context:item.context,workspace:join(f.root,'objects'),base:item.candidate.B,target:item.candidate.targetRef,paths:['sample.js']})),task=f.q.tasks().observe(definition,await observeTaskWorkspace(definition)).item;
   const request:TaskOwnerRequest={schemaVersion:1,kind:'tongxu-task-owner-request',id:'original-owner',task,source:'Explicit fixture original owner registration',question:'核对原候选材料。',from:null,participant:{...m.plan.participants[0]!,id:'original-owner',role:'issue_owner',item:task,parent:null},executionKind:native?'native_capture':'fixture',authorityIntent:null,billing:m.plan.billing,timeoutMs:1000};
@@ -30,6 +33,19 @@ async function fixture(t:test.TestContext,remote='normal',message='complete',own
   const plan={schemaVersion:1 as const,kind:'tongxu-publication-return' as const,store:f.store,operation:f.result.operation,task,taskLink:link.link,id:'formal-return',source:'Explicit bounded original-owner RETURN notification',question:'读取完整接收原文，核对退回理由并给出必要下一步；不修改或发布。',authorityIntent:null as string|null,billing:m.plan.billing,timeoutMs:1000},path=join(f.root,'publication-return-plan.json');await writeFile(path,raw(plan));
   return {...f,m,task,definition,request,link,returnPlan:plan,returnPath:path,write:async(value:unknown=plan)=>writeFile(path,raw(value))};
 }
+
+test('published native RETURN passes its original provider final to the owner without a legacy completion file',async t=>{
+  const f=await fixture(t,'normal','complete',true,'return',false,true,true);
+  assert.equal(f.result.receiver.blobs['completed.json'],undefined);
+  const prepared=await publicationReturn(f.returnPath,'prepare');
+  assert.equal(prepared.contact,'prepared_not_sent');
+  const context=JSON.parse(f.q.taskInbox().prepare(f.task,'formal-return').context.toString());
+  const frames=(await readFile(join(f.result.receiver.directory,'claude','stdout.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  const original=JSON.stringify(frames.find(frame=>frame.type==='result').structured_output);
+  assert.equal(context.publicationReturn.receipt.fullFinal,original);
+  assert.equal(context.publicationReturn.receipt.fullFinalSha256,hash(original));
+  assert.equal(await f.count(),1);
+});
 
 test('formal RETURN carries the complete original final to the fixed owner and consumes one reply without manual copying',async t=>{
   const f=await fixture(t),before=await f.m.calls(),prepared=await publicationReturn(f.returnPath,'prepare');assert.equal(prepared.contact,'prepared_not_sent');assert.equal(prepared.newModelRequests,0);assert.equal((await f.m.calls()).length,before.length);

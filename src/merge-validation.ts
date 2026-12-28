@@ -31,10 +31,17 @@ function verificationStdout(tool:Row,read:(sha256:string)=>Buffer){
     return hash(text
       .replace(/(^([ \t]*)(?:ok|not ok) [0-9]+[^\r\n]*\r?\n\2  ---\r?\n\2  duration_ms: )[0-9]+(?:\.[0-9]+)?(?=\r?$)/gm,'$1<elapsed>')
       .replace(/(\n# duration_ms )[0-9]+(?:\.[0-9]+)?(?=\r?\n$)/,'$1<elapsed>'));
-  if(/\nℹ tests [0-9]+\r?\nℹ suites [0-9]+\r?\nℹ pass [0-9]+\r?\nℹ fail 0\r?\nℹ cancelled [0-9]+\r?\nℹ skipped [0-9]+\r?\nℹ todo [0-9]+\r?\nℹ duration_ms [0-9]+(?:\.[0-9]+)?\r?\n$/.test(text))
+  const summary=/\nℹ tests ([0-9]+)\r?\nℹ suites ([0-9]+)\r?\nℹ pass ([0-9]+)\r?\nℹ fail 0\r?\nℹ cancelled [0-9]+\r?\nℹ skipped [0-9]+\r?\nℹ todo [0-9]+\r?\nℹ duration_ms [0-9]+(?:\.[0-9]+)?\r?\n$/.exec(text);
+  if(summary){
+    // Inline programs share stdout with the reporter. An extra checkmark
+    // could be a business value; retain the entire stream on ambiguity.
+    const results=text.match(/^[ \t]*[✔﹣▶] [^\r\n]* \([0-9]+(?:\.[0-9]+)?ms\)(?=\r?$)/gm)??[];
+    if(results.length!==Number(summary[1])+Number(summary[2])||
+       results.filter(line=>line.trimStart().startsWith('✔')).length!==Number(summary[3])+Number(summary[2]))return sha256;
     return hash(text
       .replace(/(^[ \t]*[✔﹣▶] [^\r\n]*) \([0-9]+(?:\.[0-9]+)?ms\)(?=\r?$)/gm,'$1 (<elapsed>)')
       .replace(/(\nℹ duration_ms )[0-9]+(?:\.[0-9]+)?(?=\r?\n$)/,'$1<elapsed>'));
+  }
   return sha256;
 }
 

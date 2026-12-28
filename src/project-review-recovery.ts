@@ -11,6 +11,7 @@ import {withQueueRepairLock} from './queue-repair.js';
 import {safeRelativePath} from './authority-contract.js';
 import {agyClosedSession} from './agy-permissions.js';
 
+const reviewRequestLimit=16*1024*1024;
 const seats=['correctness','minimality'] as const;
 const setupMethods={
   correctness:new Set(['initialize','initialized','account/read','config/read','account/rateLimits/read','model/list','thread/start']),
@@ -139,7 +140,7 @@ function reviewClosure(directory:string,expected:Buffer,mode:'unsent'|'prepared-
 export async function reviewAttempt(directory:string){
   if(!await exists(directory))return null;
   await privateDirectory(directory,false);
-  const request=await regular(join(directory,'request.json'),2*1024*1024),attempts=join(directory,'attempts');
+  const request=await regular(join(directory,'request.json'),reviewRequestLimit),attempts=join(directory,'attempts');
   const histories:Array<{path:string;proof:ReturnType<typeof reviewClosure>}>=[];
   let path=directory;
   const names=await exists(attempts)?new Set(await readdir(attempts)):new Set<string>();
@@ -151,7 +152,7 @@ export async function reviewAttempt(directory:string){
     path=join(attempts,name);
     await privateDirectory(path,false);
     if((await regular(join(path,'previous.json'))).toString()!==canonical({sha256:proof.sha256})||
-       !(await regular(join(path,'request.json'),2*1024*1024)).equals(request))throw fail();
+       !(await regular(join(path,'request.json'),reviewRequestLimit)).equals(request))throw fail();
   }
   const assertHistory=()=>{for(const {proof} of histories)proof.assertCurrent();};
   const sealReturnedFiles=(current:ReviewCaptureFiles)=>{

@@ -821,7 +821,62 @@ test('the original native command waits for an exact decision and only approved 
   }
 });
 
-test('an explanation material refusal is saved for cold read without starting native execution',async t=>{
+test('a native explanation supplies and rechecks the complete diff across twelve valid files',async t=>{
+  const f=await openingFixture(t),repo=await repository(t),native=await repairFixture(t);
+  const draft={...openingDraft('delivered'),version:1},B=repo.H;
+  for(let i=0;i<12;i++){
+    const body=('File '+String(i).padStart(2,'0')+' '+'x'.repeat(95)+'\n').repeat(4000);
+    assert.equal(Buffer.byteLength(body),416000);
+    await writeFile(join(repo.source,'sample-'+i+'.txt'),body);
+  }
+  await git(repo.source,['add','--','.']);
+  await git(repo.source,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','twelve valid files']);
+  const H=await git(repo.source,['rev-parse','HEAD']),diff=await gitReadOnly(repo.source,['diff','--no-ext-diff',B,H,'--']);
+  assert.ok(Buffer.byteLength(diff)>4*1024*1024);
+  const candidate={kind:'local-git',repository:'local/project-repair',pr:null,H,B,target:'project-base'};
+  const report={id:draft.requestId,requestId:draft.requestId,status:'completed',candidate,H0:B,H1:H,diff,tests:{passed:true}};
+  const workflow={revision:(await readCodingWorkflowSource()).identity.revision};
+  const start=BoundedCodexSession.start;
+  t.mock.method(BoundedCodexSession,'start',(options:Parameters<typeof start>[0])=>{
+    assert.ok(options.nativeProject?.deliveryExplanation);
+    return start({...options,executionKind:'fixture'});
+  });
+  const binary=native.config.codexExecutable,script=await readFile(binary,'utf8'),marker="if(mode==='host-unavailable'&&turn===1)";
+  assert.ok(script.includes(marker));
+  await writeFile(binary,script.replace(marker,`if(context.taskAndEvidence?.technicalEvidence){
+    const material=context.taskAndEvidence,ref=material.technicalEvidence.diff;
+    const original=fs.readFileSync(ref.path);
+    if(ref.bytes!==original.length||ref.sha256!==${JSON.stringify(hash(diff))}||!original.toString().includes('File 11 '))throw Error('incomplete_diff');
+    finish({candidateH:material.candidate.H,report:'Verified complete attachment '+ref.sha256});return;
+  }`+marker));
+  f.store.create(scope,{...draft,delivery:{H,previous:null,branch:'fixture-result',workspace:repo.source,status:'received',problem:null}});
+  Object.assign(f.work,{explanations:new Map(),executor:async()=>({...native.config,executionKind:'native_capture'}),
+    implementationState:async()=>({reports:[report],requests:[{id:report.id,status:report.status,H1:H,workflow,phase:'returned'}]})});
+  const directory=f.work.explanationDirectory(draft,H,null);
+  await mkdir(join(directory,'..'),{recursive:true,mode:0o700});
+  assert.equal((await f.work.explain(scope,draft.id,{H})).state,'registered');
+  await Promise.all([...f.work.explanations.values()].map((j:any)=>j.promise));
+  const request=JSON.parse(await readFile(join(directory,'request.json'),'utf8')),ref=request.material.technicalEvidence.diff;
+  assert.equal(ref.sha256,hash(diff));assert.equal(ref.bytes,Buffer.byteLength(diff));
+  assert.equal(ref.path,'.git/tongxu-delivery.diff');
+  const cold=()=>readProjectExplanation(directory,draft.id,H,{issue:draft.issue,B,target:candidate.target});
+  const saved=await cold();assert.ok(saved?.state==='returned',JSON.stringify(saved));
+  assert.equal(saved.report,'Verified complete attachment '+hash(diff));
+  const captures=async()=>(await readFile(native.trace,'utf8')).split('\n').filter(line=>line&&JSON.parse(line).kind==='model-input').length;
+  assert.equal(await captures(),1);
+  for(const path of [join(directory,'tongxu-delivery.diff'),join(directory,'project-worktree',ref.path)]){
+    assert.equal(await readFile(path,'utf8'),diff);
+    await writeFile(path,diff.slice(0,-1)+'!');
+    assert.equal((await cold())?.state,'pending_or_unknown');
+    assert.equal((await f.work.explain(scope,draft.id,{H})).state,'pending_or_unknown');
+    await writeFile(path,diff);
+    assert.deepEqual(await cold(),saved);
+  }
+  assert.equal(await captures(),1);
+});
+
+for(const executionKind of ['fixture','native_capture'] as const)
+test('an explanation material refusal is saved for cold read without starting native execution '+executionKind,async t=>{
   const f=await openingFixture(t),repo=await repository(t),draft={...openingDraft('delivered'),version:1};
   const body='large exact line inserted for a bounded Git fixture\n'.repeat(96000);
   await writeFile(join(repo.source,'big.txt'),body);
@@ -832,7 +887,7 @@ test('an explanation material refusal is saved for cold read without starting na
   assert.ok(Buffer.byteLength(diff)>4*1024*1024);
   f.store.create(scope,{...draft,delivery:{H,previous:null,branch:'fixture-result',workspace:repo.source,status:'received',problem:null}});
   const workflow={revision:(await readCodingWorkflowSource()).identity.revision},report={id:draft.requestId,requestId:draft.requestId,status:'completed',candidate,H0:B,H1:H,diff,tests:{passed:true}};
-  Object.assign(f.work,{explanations:new Map(),executor:async()=>({executionKind:'fixture',codexExecutable:'/fixture/no-native-explanation-should-launch'}),
+  Object.assign(f.work,{explanations:new Map(),executor:async()=>({executionKind,codexExecutable:'/fixture/no-native-explanation-should-launch'}),
     implementationState:async()=>({reports:[report],requests:[{id:report.id,status:report.status,H1:H,workflow,phase:'returned'}]})});
   const directory=f.work.explanationDirectory(draft,H,null);
   await mkdir(join(directory,'..'),{recursive:true,mode:0o700});
@@ -1873,4 +1928,68 @@ test('both members read the current shared validation without a verification or 
  await assert.rejects(work.sharedMemberValidation(scope,group.id,'A'),/github_connection_unavailable/);
  await assert.rejects(work.sharedMemberValidation(scope,group.id,'C'),/binding_changed/);
  await assert.rejects(work.sharedMemberValidation(scope,'foreign','B'),/binding_changed/);
+});
+
+for(const passed of [false,true])test('shared history verifies the original Git tree and test receipt after a member moves, passed='+passed,async t=>{
+ const {ProjectChat}=await import('../../src/project-chat.js');
+ const f=await repository(t),docker=await dockerProtocolFixture(t),image=(await docker.read()).image;
+ await git(f.source,['rm','--','unrelated.bin']);
+ const commit=async(name:string)=>{
+   await writeFile(join(f.source,name),name);
+   await git(f.source,['add','--',name]);
+   await git(f.source,['-c','user.name=fixture','-c','user.email=f@local','commit','-m',name]);
+   return git(f.source,['rev-parse','HEAD']);
+ };
+ const B=await commit('base.txt'),a=await commit('a.txt');
+ await git(f.source,['checkout','--detach',B]);
+ const b=await commit('b.txt'),dependencyDirectory=join(f.root,'node_modules');
+ await mkdir(dependencyDirectory);
+ const targets=[a,b].map((H,i)=>({id:randomUUID(),target:{source:'source-'+i,requestId:randomUUID()},H}));
+ const group={id:randomUUID(),anchor:targets[0]!.id,members:targets.map(({H,...member})=>member)};
+ const decision={group,inputSha256:hash('shared'),reviewRun:hash('joint review'),requirement:'both changes',acceptance:['both files'],
+   validation:{script:"import fs from 'node:fs';for(const p of ['a.txt','b.txt'])if(!fs.existsSync(p))process.exit(7);process.exit("+(passed?0:1)+")"}};
+ const members=targets.map(({H,target})=>({source:target.source,root:target.requestId,originalHead:B,authorityHead:H,H,
+   executor:docker.config,dependencyDirectory,workspace:f.source}));
+ const drafts=targets.map(({target,H},i)=>({...target,id:randomUUID(),version:1,projectDevelopment:true,stopRequested:false,
+   preparation:{repositoryPath:f.source,H:B},issue:{bodySha256:hash('issue '+i)},delivery:{status:'received',H}}));
+ const active={...scope,repository:{...scope.repository,defaultHead:B,defaultBranch:'main'}};
+ t.mock.method(ProjectChat,'sharedCombinationCheckpoint',()=>()=>{});
+ const store:any={list:()=>drafts,get:(_:unknown,id:string)=>drafts.find(d=>d.id===id),deliveryCheckpoint:()=>()=>{}};
+ const work=Object.assign(Object.create(ProjectWork.prototype),{store,config:{root:f.root},sharedSource:{root:f.root},accepting:true,
+   sharedSupplementPlanning:async()=>({decision,verification:{imageId:image}}),explanations:new Map(),
+   explanationDirectory:()=>f.root,readExplanation:async()=>null,coveredMembers:()=>assert.fail('must not authorize current members')});
+ const inputs=work.sharedIntegrationInputs(active,decision,members);
+ await mkdir(inputs.directory,{recursive:true,mode:0o700});await writeFile(inputs.testPlan,inputs.bytes);
+ const combo=await sharedWorkIntegration(inputs.directory,inputs.binding,f.source,members,async()=>{});
+ const project:Parameters<typeof validateWorkIntegration>[2]={projectFiles:true,
+   sourceCandidate:{kind:'github-pr',repository:scope.repository.fullName,pr:1,H:b,B,target:'main'},
+   materialPaths:[],protectedPaths:[],contract:'Fixture registration',testPlan:inputs.testPlan,testPlanSha256:inputs.testPlanSha256,
+   dependencyHash:await dependencyDigest(dependencyDirectory),generatedDirectories:['dist']};
+ const result=await validateWorkIntegration(combo.directory,combo.input,project,async()=>{},async()=>({}),image);
+ assert.equal(result.state,passed?'tested':'failed');
+ const binding=work.sharedReviewBinding(decision,members,inputs,result);
+ store.sharedIntegrations=()=>[binding];
+ const prior=(await docker.read()).calls;
+ drafts[0]!.stopRequested=true;drafts[0]!.delivery.H=await commit('later.txt');
+ assert.throws(()=>work.sharedIntegrationInputs(active,decision,members),/member_pending/);
+ assert.equal(await work.sharedDelivery(active,group.id,undefined,drafts[1]!.id,true),null);
+ if(passed){
+   drafts[0]!.stopRequested=false;
+   const next=structuredClone(binding);
+   next.H='c'.repeat(40);
+   next.shared.members[0].result.authorityHead=drafts[0]!.delivery.H;
+   store.sharedIntegrations=()=>[binding,next];
+   assert.equal(work.sharedReference(active,group.id,undefined,drafts[1]!.id,true),next);
+   store.sharedIntegrations=()=>[binding];
+ }
+ assert.equal(work.sharedHistory(active,group.id,drafts[1]!.id)[0].passed,passed);
+ assert.deepEqual(work.sharedHistory(active,group.id,drafts[1]!.id,binding.H),[]);
+ const read=()=>work.sharedDelivery(active,group.id,binding.H,drafts[1]!.id,true);
+ const original=await read();
+ assert.equal(original.applicability(),'changed');
+ assert.equal(original.validation.state,result.state);
+ assert.equal(original.validation.H,binding.H);
+ await writeFile(join(combo.directory,'validation/receipt.json'),'{}');
+ await assert.rejects(read,/binding_changed/);
+ assert.deepEqual((await docker.read()).calls,prior);
 });

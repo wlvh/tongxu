@@ -45,7 +45,7 @@ async function loadProjectWorks(detail=false){
     if(d.reloadDetail)return;
     if(!d.selected&&!d.newWork){const conversation=chatData()?.conversationId;d.selected=d.requestedIssue!==null?value.works.find(w=>w.issue.number===d.requestedIssue)?.id??null:value.works.find(w=>w.conversationId===conversation)?.id??value.works[0]?.id??null;}
     const summary=value.works.find(w=>w.id===d.selected),signature=JSON.stringify([summary?.updatedAt,summary?.execution?.phase,summary?.execution?.status,summary?.execution?.H1,summary?.execution?.lastRecordedAt,summary?.execution?.reason]);
-    if(d.selected&&(detail||summary?.issueReviewActive||signature!==d.detailSignature||projectWorkDetailRunning(d))){
+    if(d.selected&&(detail||summary?.active||summary?.issueReviewActive||signature!==d.detailSignature||projectWorkDetailRunning(d))){
       const result=await api('/api/project-work/'+d.selected);
       if(!current()||d.reloadDetail||d.selected!==result.draft.id)return;
       d.detail=result;d.detailSignature=signature;if(!d.goalEdited)d.goal=result.draft.draftGoal??result.draft.goal;
@@ -67,11 +67,11 @@ async function loadProjectWorks(detail=false){
     }
   }
 }
-async function projectWorkAction(action){
-  const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;if(!d||d.pending)return;d.pending=true;d.actionError=null;render();
+async function projectWorkAction(action,busy='pending'){
+  const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;if(!d||d[busy])return;d[busy]=true;d.actionError=null;render();
   try{await action(d,current);if(!current())return;await loadProjectWorks(true);if(current())void loadProjectChat();}
   catch(e){if(current())d.actionError=projectWorkError(e.message);}
-  finally{d.pending=false;if(current())render();}
+  finally{d[busy]=false;if(current())render();}
 }
 // A different work's validation can keep the ordinary action pending for minutes.
 async function stopProjectWork(d,id){
@@ -103,8 +103,16 @@ function projectWorkLauncher(){
 function projectWorkReviewReport(company,seat,historical=false){
   const report=append(el('details',null,'panel'),el('summary',[company,seat.model,seat.exchanged.verdict].filter(Boolean).join(' · ')),
     historical?el('p','历史报告，材料交付待核。','small'):null,
-    el('p',seat.initial.report,'chat-text'),el('p',seat.exchanged.report,'chat-text'));
-  const reports=[seat.initial,seat.exchanged];
+    el('p',seat.initial.report,'chat-text'));
+  const reports=seat.reports??[seat.initial,seat.exchanged];
+  for(const [index,page] of reports.slice(1,-1).entries()){
+    const part=append(el('details'),el('summary','补读 '+(index+1)),el('p',page.report,'chat-text'));
+    for(const finding of page.findings??[])part.append(el('p',finding.id+' · '+finding.description),el('pre',finding.evidence.join('\n')));
+    for(const gap of page.coverageGaps??[])part.append(el('p','待补证据 · '+gap));
+    for(const question of page.ownerQuestions??[])part.append(el('p','本人问题 · '+question));
+    report.append(part);
+  }
+  report.append(el('p',seat.exchanged.report,'chat-text'));
   const findings=[...new Map(reports.flatMap(r=>r.findings??[]).map(f=>[JSON.stringify(f),f])).values()];
   const gaps=[...new Set(reports.flatMap(r=>r.coverageGaps??[]))];
   if(findings.length){
@@ -158,6 +166,10 @@ function renderProjectWork(){
   if(d.issueDraftAvailable===false)proposal.append(el('p','启用编程工作流后可拟定新草案。已有草案和 GitHub Issue 仍可打开。','small'));
   if(originalProposal?.state==='running'){
     proposal.append(el('p','正在拟定 Issue 和验收计划。','small'));
+    const stopDraft=el('button','停止拟定这份草案','outline');
+    stopDraft.disabled=!!d.stoppingDraft;
+    stopDraft.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+originalProposal.requestId+'/stop-draft',{}),'stoppingDraft');
+    proposal.append(stopDraft);
     const command=originalProposal.nativeCommand;
     if(command){
       proposal.open=true;
@@ -170,6 +182,8 @@ function renderProjectWork(){
         proposal.append(button);
       }
     }
+  }else if(originalProposal?.state==='stopped'){
+    proposal.append(el('p','已停止后续拟定，原草案请求和已发出的输入保留。','small'));
   }else if(originalProposal?.state==='refused'){
     proposal.open=true;
     proposal.append(el('h3',originalProposal.stage==='author'?'Issue 作者明确拒绝了本次请求':'验收计划拟定者明确拒绝了本次请求'),
@@ -190,7 +204,11 @@ function renderProjectWork(){
         if(current())popup.location.replace(destination.href);else popup.close();
       }catch(error){popup.close();throw error;}
     });
-    if(originalProposal.publishedIssue)proposal.append(el('p','已关联 GitHub Issue #'+originalProposal.publishedIssue+'。','small'));
+    if(originalProposal.needsSeal){
+      const seal=el('button','核对并登记已有草案，不重新拟定','outline');seal.disabled=d.pending;
+      seal.onclick=()=>projectWorkAction(()=>projectWorkPost('/draft-issue',{requestId:originalProposal.requestId,goal:originalProposal.goal,sealOnly:true}));
+      proposal.append(seal);
+    }else if(originalProposal.publishedIssue)proposal.append(el('p','已关联 GitHub Issue #'+originalProposal.publishedIssue+'。','small'));
     else if(!originalProposal.publicationAbandoned)proposal.append(githubDraft);
     else proposal.append(el('p','已结束这次待关联的发布，草案仍保留。','small'));
     if(originalProposal.publicationPending){
@@ -241,7 +259,7 @@ function renderProjectWork(){
         section.append(el('p',message+(v.B?' · 目标 '+v.target+' '+v.B:''),v.state==='failed'?'github-error':'small'));
       }
       for(const ref of receipt.history||[]){
-        const history=el('section',null,'collaboration'),open=el('button','核对历史成果 '+ref.H,'outline');
+        const history=el('section',null,'collaboration'),open=el('button',(ref.passed===false?'核对历史验证失败 ':'核对历史成果 ')+ref.H,'outline');
         history.append(el('p','原目标 '+ref.target+' '+ref.B,'small'),open);section.append(history);
         open.onclick=async()=>{
           if(projectWorkData()!==d||d.selected!==item.id||open.disabled)return;
@@ -250,6 +268,7 @@ function renderProjectWork(){
             const original=await api('/api/project-work/'+item.id+'/shared-history/'+receipt.requestId+'/'+ref.H);
             if(original.H!==ref.H||original.B!==ref.B||original.target!==ref.target)throw Error('project_shared_supplement_binding_changed');
             history.append(el('p','历史受测树 '+original.T+' · 登记计划 '+original.criteria.testPlanSha256,'small'));
+            if(original.validation?.passed===false)history.append(el('p','历史验证失败 · '+original.validation.tools.map(t=>t.id+' '+t.status).join('，'),'github-error'));
             if(original.explanation?.state==='returned')history.append(el('div',original.explanation.report,'chat-text'));
           }catch{history.append(el('p','历史成果原件未能核实。','github-error'));open.disabled=false;}
         };
@@ -405,7 +424,8 @@ function renderProjectWork(){
     prepare.disabled=d.pending||active;
     prepare.onclick=()=>projectWorkAction(x=>projectWorkPost('/'+item.id+'/prepare',{goal:x.goal}));
     section.append(prepare);
-    if(item.preparation?.proposal&&!item.catalog&&!item.stopRequested){const recheck=el('button','只重新核对当前条件，不重做模型调查');recheck.disabled=d.pending||active;recheck.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/recheck',{}));section.append(recheck);}if(item.restart){section.append(el('p','原失败及原改动、报告保留；后继从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。','small'));if(item.version===item.restart.predecessor.version&&!item.stopRequested){const resume=el('button','继续结清原失败并准备一次新版本');resume.disabled=d.pending||active;resume.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',{}));section.append(resume);}}
+    if(item.preparation?.proposal&&!item.catalog&&!item.stopRequested){const recheck=el('button','只重新核对当前条件，不重做模型调查');recheck.disabled=d.pending||active;recheck.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/recheck',{}));section.append(recheck);}if(item.restart){const retained=item.restart.predecessor.resumeNative;
+      section.append(el('p',retained?'保留原工作区改动并继续原 Codex 会话，原失败及报告保留。':'原失败及原改动、报告保留；后继从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。','small'));if(item.version===item.restart.predecessor.version&&!item.stopRequested){const resume=el('button',retained?'继续结清原失败，保留改动并继续原 Codex 会话':'继续结清原失败并准备一次新版本');resume.disabled=d.pending||active;resume.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',retained?{resumeNative:true}:{}));section.append(resume);}}
     const showDiagnostic=(diagnostic,label)=>{if(!diagnostic)return;const box=append(el('section',null,'note-card'),el('h3',label+' · 未接受的准备问题'),el('p','原准备未通过严格解析；以下仅为原过程提出的问题，不是已接受方案或批准。'));for(const q of diagnostic.questions)box.append(el('p',q,'github-error'));if(diagnostic.source)box.append(append(el('details'),el('summary','查看原问题来源（只读）'),el('p','原输入：'+diagnostic.source.inputSha256),el('p','原输出：'+diagnostic.source.stdoutSha256),el('p','原轮次：'+diagnostic.source.turnId)));box.append(el('p',diagnostic.nextStep,'small'));section.append(box);};
     showDiagnostic(d.detail.preparationDiagnostic,'本版本');for(const old of d.detail.history||[])showDiagnostic(old.preparationDiagnostic,'历史版本 '+old.version);
     if(d.detail.validationProblem)section.append(el('p',projectWorkError(d.detail.validationProblem),'github-error'));
@@ -428,7 +448,7 @@ function renderProjectWork(){
         const confirmation={version:item.version,proposalSha256:item.preparation.proposalSha256||item.preparation.proposalDigest};
         const addStart=(label,projectDevelopment)=>{const start=el('button',label);start.disabled=d.pending||active;start.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/start',{...confirmation,...(projectDevelopment?{projectDevelopment:true}:{})}));section.append(start);};
         if(item.stage==='authorizing')addStart('核对原批准并继续原工作',item.projectDevelopment);
-        else if(item.restart){if(!item.projectDevelopment||item.currentCheck)addStart(item.projectDevelopment?'使用原项目授权从原起点重做一次':'确认本次重做的原文件范围',item.projectDevelopment);}
+        else if(item.restart){if(!item.projectDevelopment||item.currentCheck)addStart(item.restart.predecessor.resumeNative?'使用原项目授权保留改动并继续原 Codex 会话':item.projectDevelopment?'使用原项目授权从原起点重做一次':'确认本次重做的原文件范围',item.projectDevelopment);}
         else{
           const modes=d.detail.preparationModes;
           if(modes?.project)addStart(d.development?'使用项目授权开始这项工作':'授权本项目并开始',true);
@@ -478,13 +498,13 @@ function renderProjectWork(){
       const edit=el('button',item.restart?'核查本次替换是否在写入前被拒绝':'核查替换请求，结清后从原起点重做一次','outline');
       edit.disabled=d.pending;edit.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',{}));section.append(edit);
     }
-    if(item.catalog&&!item.stopRequested&&!active&&!current?.execution?.readonlyFailureBlocked&&!current?.execution?.supplement&&current?.execution?.reason==='executor_wait_timeout'){
+    if(!item.restart?.predecessor?.resumeNative&&item.catalog&&!item.stopRequested&&!active&&!current?.execution?.readonlyFailureBlocked&&!current?.execution?.supplement&&current?.execution?.reason==='executor_wait_timeout'){
       const native=!!current.execution.nativeExecution;
       const label=native?'核对原生回合，结清后从原起点重做一次':item.restart?'核对并结清已结束的只读超时':'核对只读超时，结清后从原起点重做一次';
       const ended=el('button',label,'outline');ended.disabled=d.pending;ended.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',{}));
       section.append(ended,el('p',native?'先读回原会话、核对进程及工作树。中断时已写入的改动保留在原工作树。':'先严格核对完整原件、所有受控进程与只读效果；条件不足时保留原未知，不释放或重发。','small'));
     }
-    if(item.projectDevelopment&&!item.stopRequested&&!active&&!item.restart?.predecessor?.resumeNative&&
+    if(item.projectDevelopment&&!item.stopRequested&&!active&&(!item.restart||item.version!==item.restart.predecessor.version)&&
        current?.execution?.failureKind==='ended_native_implementation_timeout'){
       const resume=el('button','保留改动并继续原 Codex 会话','outline');
       resume.disabled=d.pending;

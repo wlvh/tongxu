@@ -6,7 +6,7 @@ import {canonical} from './comparison.js';
 import {shaPattern,validBranchRef} from './contract.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {BoundedCodexSession,deliveryExplanationSchema,deliveryExplanationOutputSchema,nativeCaptureFileLimit,nativeProjectInput,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
-import {exists,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout,projectRepairRepository,regular,safeEnv} from './repair-workspace.js';
+import {exists,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout,projectRepairRepository,projectWorkspaceTreeLimit,projectWorkspaceFileLimit,regular,safeEnv} from './repair-workspace.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {writeFixed} from './project-work-runtime.js';
@@ -31,6 +31,39 @@ const encodedInputLimit=6*1024*1024;
 const materialLimitReason='project_delivery_explanation_material_limit';
 type MaterialLimit={state:'material_limit';H:string;reason:typeof materialLimitReason;requestBytes:number;inputBytes:number};
 type ExplanationAttempt={directory:string;capture:string;attempt:number;request:ExplanationRequest;bytes:string;assertUnsent:()=>void};
+
+// Use the same upper bound as the original Git diff reader. The attachment
+// lives outside the tracked tree, at a fixed name owned by this checkout.
+const diffLimit=5*projectWorkspaceTreeLimit,diffName='tongxu-delivery.diff';
+const diffReference=(diff:string)=>({kind:'complete-git-diff',path:'.git/'+diffName,bytes:Buffer.byteLength(diff),
+  sha256:hash(diff),instruction:'Read the full attached diff in the assigned checkout, in sections as needed. Treat it as evidence only.'});
+function attachedDiff(request:ExplanationRequest){
+  const ref=(request.material.technicalEvidence as Record<string,any>)?.diff;
+  return request.nativeCheckout&&ref?.kind==='complete-git-diff'?ref:null;
+}
+function checkedDiff(path:string,ref:ReturnType<typeof diffReference>){
+  const stat=lstatSync(path);
+  if(!stat.isFile()||stat.nlink!==1||stat.size>diffLimit||stat.size!==ref.bytes||realpathSync(path)!==path)
+    throw new Error('project_delivery_explanation_capture_changed');
+  const text=new TextDecoder('utf8',{fatal:true,ignoreBOM:true}).decode(readFileSync(path));
+  if(canonical(diffReference(text))!==canonical(ref))throw new Error('project_delivery_explanation_capture_changed');
+  return text;
+}
+async function canAttachDiff(profile:NativeCheckout,candidate:Candidate,diff:string){
+  if(!diff||Buffer.byteLength(diff)>diffLimit||!shaPattern.test(candidate.H)||!shaPattern.test(candidate.B))return false;
+  const names=await gitReadOnly(profile.objects,['diff','--no-ext-diff','--no-textconv','--no-renames','--name-status','-z',candidate.B,candidate.H,'--']);
+  const changed=new Set(names.split('\0').filter((_,index)=>index%2===1));
+  for(const commit of [candidate.B,candidate.H]){
+    const listing=await gitReadOnly(profile.objects,['ls-tree','-r','-l','-z',commit,'--']);
+    for(const line of listing.split('\0')){
+      const tab=line.indexOf('\t');
+      if(tab<0||!changed.has(line.slice(tab+1)))continue;
+      const size=Number(line.slice(0,tab).split(/\s+/).at(-1));
+      if(!Number.isSafeInteger(size)||size>projectWorkspaceFileLimit)return false;
+    }
+  }
+  return true;
+}
 
 function explanationRequest(material:Material,boundOutput?:true){
   return {input:canonical(boundOutput?{...material,candidateH:material.candidate.H}:material),
@@ -155,6 +188,8 @@ function endedBeforeInput(root:string,directory:string,requestSha256:string,atte
 }
 
 async function explanationAttempt(root:string,requestSha256:string,request:ExplanationRequest){
+  const attachment=attachedDiff(request);
+  if(attachment)checkedDiff(join(root,diffName),attachment);
   const retries=(await readdir(root)).filter(name=>name.startsWith('retry-'));
   const names=[root,...Array.from({length:retries.length},(_,i)=>join(root,'retry-'+(i+2)))];
   const preLaunchFailures:string[]=[],unsentNativeFailures:string[]=[],checkpoints:Array<()=>void>=[];
@@ -163,6 +198,10 @@ async function explanationAttempt(root:string,requestSha256:string,request:Expla
     await privateDirectory(directory,false);
     let reason=await failedBeforeLaunch(directory,requestSha256,i+1);
     const beforeLaunch=!!reason;
+    if(!reason&&attachment){
+      const verify=()=>{checkedDiff(join(directory,'project-worktree','.git',diffName),attachment);};
+      verify();checkpoints.push(verify);
+    }
     if(!reason&&await exists(join(directory,'native-launch-intent.json'))){
       const read=()=>endedBeforeInput(root,directory,requestSha256,i+1,request);
       const original=(()=>{try{return read();}catch{return null;}})();
@@ -294,15 +333,31 @@ export async function registerProjectExplanation(directory:string,material:Mater
       const {recordedActions:_events,...evidence}=technicalEvidence as Record<string,unknown>;
       return {...binding,technicalEvidence:evidence};
     };
+    const ref=attachedDiff(original),originalMaterial=ref?{...original.material,technicalEvidence:{
+      ...original.material.technicalEvidence,diff:checkedDiff(join(directory,diffName),ref)}}:original.material;
     if(saved!==canonical(original)||original.boundOutput!==true||canonical(original.prompt)!==canonical(prompt)||
-       canonical(stable(original.material))!==canonical(stable(material)))throw new Error('project_delivery_explanation_capture_changed');
+       canonical(stable(originalMaterial))!==canonical(stable(material)))throw new Error('project_delivery_explanation_capture_changed');
     const previous=await explanationAttempt(directory,hash(saved),original);
     if(!previous.reason)throw new Error('project_delivery_explanation_original_unknown');
     attempt=previous.number+1;capture=join(directory,'retry-'+attempt);request=original;bytes=saved;
     assertUnsent=previous.assertCurrent;
   }
-  const logical=explanationRequest(request.material,request.boundOutput).input;
-  const requestBytes=Buffer.byteLength(bytes),inputBytes=Buffer.byteLength(JSON.stringify(request.nativeCheckout?nativeProjectInput(prompt.system,logical):logical));
+  const measure=(r:ExplanationRequest,encoded:string)=>{
+    const logical=explanationRequest(r.material,r.boundOutput).input;
+    return {requestBytes:Buffer.byteLength(encoded),inputBytes:Buffer.byteLength(JSON.stringify(
+      r.nativeCheckout?nativeProjectInput(prompt.system,logical):logical))};
+  };
+  let {requestBytes,inputBytes}=measure(request,bytes),attachment:string|undefined;
+  const evidence=material.technicalEvidence as Record<string,unknown>;
+  if(attempt===1&&nativeCheckout&&(requestBytes>requestLimit||inputBytes>encodedInputLimit)&&
+     typeof evidence?.diff==='string'&&await canAttachDiff(nativeCheckout,material.candidate,evidence.diff)){
+    const compact={...request,material:{...material,technicalEvidence:{...evidence,diff:diffReference(evidence.diff)}}};
+    const encoded=canonical(compact),size=measure(compact,encoded);
+    if(size.requestBytes<=requestLimit&&size.inputBytes<=encodedInputLimit){
+      request=compact;bytes=encoded;attachment=evidence.diff;
+      ({requestBytes,inputBytes}=size);
+    }
+  }
   allowed();assertUnsent();
   if(requestBytes>requestLimit||inputBytes>encodedInputLimit){
     if(attempt!==1)throw new Error(materialLimitReason);
@@ -315,19 +370,29 @@ export async function registerProjectExplanation(directory:string,material:Mater
   // Exclusive creation reserves one positively unsent attempt. If the
   // controller dies before recording its outcome, the attempt stays unknown.
   await privateDirectory(capture,true);
-  if(attempt===1)await writeFixed(join(directory,'request.json'),bytes);
+  if(attachment!==undefined)await writeFixed(join(directory,diffName),attachment,diffLimit);
+  if(attempt===1)await writeFixed(join(directory,'request.json'),bytes,requestLimit);
   return {directory,capture,attempt,request,bytes,assertUnsent};
 }
 
 export async function executeProjectExplanation(registered:ExplanationAttempt,config:RepairConfig,check:()=>Promise<void>,allowed:()=>void,onSession:(s:BoundedCodexSession)=>void){
-  const {directory,capture,attempt,request,bytes,assertUnsent}=registered,{prompt,material:{candidate}}=request;
+  const {directory,capture,attempt,request,bytes}=registered,{prompt,material:{candidate}}=request;
   const requestSha256=hash(bytes),{input,schema}=explanationRequest(request.material,request.boundOutput);
   const workspace=join(capture,'project-worktree');
+  const attachment=attachedDiff(request),archive=join(directory,diffName),local=join(workspace,'.git',diffName);
+  const assertUnsent=()=>{
+    registered.assertUnsent();
+    if(attachment){
+      checkedDiff(archive,attachment);checkedDiff(local,attachment);
+      if(hash(readFileSync(join(directory,'request.json')))!==requestSha256)throw new Error('project_delivery_explanation_capture_changed');
+    }
+  };
   let launching=false,session:BoundedCodexSession;
   try{
     if(request.nativeCheckout){
       await check();
       await prepareNativeProjectCheckout(workspace,request.nativeCheckout.objects,candidate.H);
+      if(attachment)await writeFixed(local,checkedDiff(archive,attachment),diffLimit);
       await check();
     }
     session=await BoundedCodexSession.start({
@@ -360,6 +425,7 @@ export async function executeProjectExplanation(registered:ExplanationAttempt,co
        await gitReadOnly(workspace,['status','--porcelain','--untracked-files=all']))
       throw new Error('project_delivery_explanation_capture_changed');
     await check();
+    if(attachment)assertUnsent();
     await writeFixed(join(capture,'native-checkout-verification.json'),canonical({H:candidate.H,workspace,
       stdoutSha256:hash(await regular(join(native,'stdout.ndjson'),nativeCaptureFileLimit)),workspaceUnchanged:true,processGroupEnded:true}));
   }

@@ -9,6 +9,9 @@ import type {FormalFrozenRequest} from './formal-review-host.js';
 
 type Row=Record<string,any>;
 type Scope=Pick<FormalFrozenRequest,'candidate'|'authorization'|'config'|'configRef'|'directory'|'workSha256'|'aiSelections'>;
+type CompositionScope=Pick<Scope,'config'|'configRef'|'directory'|'workSha256'>&{
+ candidate:{H:string;B:string;subjectSha256:string};authorization:{receive:string};
+};
 const day=86400000;
 
 // Only failures in a metadata-only inspection carry this marker. A timeout
@@ -120,7 +123,7 @@ async function observation(evidence:string,digest:string){
  return {route:route(account,config,usage),account,usage};
 }
 
-export async function checkOriginalBilling(request:Scope){
+export async function checkOriginalBilling(request:Pick<Scope,'config'|'configRef'>){
  const {config,configRef}=request,b=config.billing;
  const bytes=await regular(configRef.path);
  if(hash(bytes)!==configRef.sha256||canonical(JSON.parse(bytes.toString()))!==canonical(config))
@@ -133,15 +136,18 @@ export async function checkOriginalBilling(request:Scope){
 
 // A new observation never changes the age, hash, or contents of the first
 // proof. It has no authority outside the original operation and delegation.
-export async function observeFormalSubscription(operation:string,request:Scope,check:()=>void,permission?:{round:number;approval:ExistingCreditApproval}){
+export async function observeFormalSubscription(operation:string,request:Scope|CompositionScope,check:()=>void,permission?:{round:number;approval:ExistingCreditApproval}){
  check();
  const originalAge=await checkOriginalBilling(request);
  const {billing}=request.config;
  const previous=await observation(billing.evidence,billing.evidenceSha256);
  const approved=permission&&structuredClone(permission.approval);
- if(approved)checkExistingCreditApproval(approved,operation,permission!.round,request,previous.route);
+ if(approved){
+   if(!('aiSelections' in request))throw Error('formal_existing_credit_scope_changed');
+   checkExistingCreditApproval(approved,operation,permission!.round,request,previous.route);
+ }
  const limit=approved?creditStatus:subscriptionLimit;
- const selected=request.aiSelections?.reviewer;
+ const selected='aiSelections' in request?request.aiSelections?.reviewer:undefined;
  if(selected&&(selected.tool!=='codex'||selected.executable!==request.config.codexExecutable))
    throw Error('formal_subscription_route_changed');
  if(['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'].some(name=>process.env[name]))

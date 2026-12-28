@@ -253,3 +253,64 @@ test('a subscription check distinguishes a missing cap from a different account 
    assert.equal(f.run('formalData().pending'),false);
  }
 });
+
+test('a formal stop bypasses an in-flight action, suppresses repeats and replaces the stale poll',async()=>{
+  const reads:Array<(v:unknown)=>void>=[],flush=()=>new Promise(resolve=>setImmediate(resolve));
+  const f=await ui({api:()=>new Promise(resolve=>reads.push(resolve))});
+  const poll=f.run('loadFormalReviews()');
+  const start=f.run("formalWork('seat','start','original')");
+  const stop=f.run("formalWork('seat','stop','original')");
+  await f.run("formalWork('seat','stop','original')");
+  assert.equal(f.calls.length,2);
+  assert.match(f.calls[1].path,/seat\/stop$/);
+  assert.deepEqual(JSON.parse(f.calls[1].options.body),{operation:'original'});
+  f.calls[1].resolve({ok:true,json:async()=>({})});await flush();
+  assert.equal(f.run('formalData().pending'),true);
+  assert.equal(f.run('formalData().reloadRequested'),true);
+  reads[0]!({entries:[{id:'pre-stop',requests:[]}]});await flush();
+  assert.equal(reads.length,2);
+  assert.equal(f.run("formalData().entries.some(e=>e.id==='pre-stop')"),false);
+  reads[1]!({entries:[{id:'after-stop',requests:[]}]});await Promise.all([poll,stop]);
+  assert.equal(f.run('formalData().entries[0].id'),'after-stop');
+  f.calls[0].resolve({ok:true,json:async()=>({})});await flush();
+  reads[2]!({entries:[{id:'settled',requests:[]}]});await start;
+  assert.equal(f.run('formalData().entries[0].id'),'settled');
+  assert.equal(f.run('formalData().pending'),false);
+  assert.equal(f.calls.length,2);
+});
+
+test('a repair scope report keeps each selected and withheld item with its own basis and evidence',async()=>{
+  const f=await ui(),items=[{id:'R1',independent:true,basis:'Bounded fix',evidence:['code:2','test:8']},
+    {id:'R2',independent:false,basis:'Unresolved requirement',evidence:['issue:21']}];
+  const text=f.run('formalStageText('+JSON.stringify({key:'round-2/repair-scope',role:'reviewer',result:{report:{items}}})+',true)');
+  assert.match(text,/R1 · 可独立修复\nBounded fix\ncode:2\ntest:8\n\nR2 · 暂缓\nUnresolved requirement\nissue:21/);
+  assert.doesNotMatch(text,/尚无可核对/);
+  assert.equal(f.calls.length,0);
+});
+
+test('the formal panel distinguishes finished rounds and an unrun test from active stages and failed tests',async()=>{
+  const p=await page();
+  p.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));
+  const stages=[{key:'round-1/correctness-initial',dispatched:true},{key:'round-1/impact-initial',dispatched:false},
+    {key:'round-2/correctness-exchange',dispatched:true,returned:true},{key:'round-2/fix',dispatched:true}];
+  const request={operation:'review',round:1,executionRound:2,workflowRevision:'c'.repeat(40),phase:'waiting',holdsTarget:true,
+    candidate:{H:'a'.repeat(40),B:'b'.repeat(40),target:'main',pr:1},stages,result:{repairScope:{selected:['R1'],withheld:['R2']}}};
+  const entry={id:'configured',source:'source',requests:[request]};
+  p.run('Object.assign(formalData(),'+JSON.stringify({available:true,loaded:true,pending:true,entries:[entry]})+')');
+  const nodes=(el:any):any[]=>[el,...el.children.flatMap(nodes)];
+  const panel=()=>nodes(p.run("formalReviewPanel('source')"));
+  const text=()=>panel().map(n=>n.textContent).join('\n');
+  assert.match(text(),/初审 · 本轮已结束，未取得完整报告/);
+  assert.match(text(),/初审 · 本轮已结束，未派发/);
+  assert.match(text(),/交流 · 原报告已记录/);
+  assert.match(text(),/会话修复 · 已派发，等待完整结果/);
+  assert.doesNotMatch(text(),/登记测试失败|登记测试通过/);
+  assert.equal(panel().find(n=>n.textContent==='停止后续动作').disabled,false);
+  p.run("Object.assign(formalData().entries[0].requests[0],{holdsTarget:false,phase:'needs_evidence'})");
+  assert.doesNotMatch(text(),/等待完整结果|等待派发/);
+  for(const passed of [false,true]){
+    p.run('formalData().entries[0].requests[0].result.testsPassed='+passed);
+    assert.match(text(),passed?/登记测试通过/:/登记测试失败/);
+  }
+  assert.equal(p.fetchCalls.length,0);
+});

@@ -175,7 +175,11 @@ function refusedReviewToolsEnded(binding:ResultBinding,sent:any[],received:any[]
 }
 
 const rejectedFiles=['native-boundary-failure.json','reconciled-tools.json'];
-function readEndedReviewOriginal(directory:string,files:Lane['files'],refused:boolean|'invalid'=false,count=1,continued=false){
+// Older primary verifiers checked the batch after the native turn had
+// already closed. Only its exact successful transport can replace the
+// rejection receipt, and only for a provably mismatched verification batch.
+const closedVerificationFiles=(count:number)=>['completed.json','reconciled-tools.json','turn-'+count+'-final.json'];
+function readEndedReviewOriginal(directory:string,files:Lane['files'],refused:boolean|'invalid'=false,count=1,continued=false,prior?:Lane['files']){
   const read=capturedRead(directory,files);
   const binding=JSON.parse(read('binding.json')),launch=JSON.parse(read('launch.json')),thread=JSON.parse(read('thread.json')).thread;
   const sent=read('stdin.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
@@ -220,19 +224,52 @@ function readEndedReviewOriginal(directory:string,files:Lane['files'],refused:bo
   let invalidText:string|undefined;
   if(refused==='invalid'){
     const parsed=parseCodexResult(Buffer.from(read('stdout.ndjson')),binding,JSON.parse(read('reconciled-tools.json')));
-    const boundary=JSON.parse(read('native-boundary-failure.json'));
     const last=parsed.turns.at(-1),schema=turns.at(-1).params.outputSchema;
+    const verification=canonical(schema)===canonical(formalVerificationSchema);
     if(parsed.status!=='final_observed'||last?.id!==ids.at(-1)||!last?.final||
-       boundary.stage!=='turn_rejected'||canonical(boundary.turnIds)!==canonical(ids)||
-       canonical(schema)!==canonical(formalReviewSchema)&&canonical(schema)!==canonical(formalVerificationSchema))
-      throw interruptedUnverified();
+       !verification&&canonical(schema)!==canonical(formalReviewSchema))throw interruptedUnverified();
+    let reason:string;
+    if(files['native-boundary-failure.json']){
+      const boundary=JSON.parse(read('native-boundary-failure.json'));
+      if(boundary.stage!=='turn_rejected'||canonical(boundary.turnIds)!==canonical(ids))throw interruptedUnverified();
+      reason=boundary.reason;
+    }else{
+      if(!verification||lstatSync(join(directory,'native-boundary-failure.json'),{throwIfNoEntry:false}))throw interruptedUnverified();
+      const exit=JSON.parse(read('exit.json')),report=JSON.parse(last.final.text);
+      validateFormalVerificationReport(report,binding.candidate.H,report.batchSha256);
+      if(exit.code!==0||exit.signal!==null||
+         canonical(JSON.parse(read('turn-'+count+'-final.json')))!==canonical({turnId:last.id,subjectCandidate:binding.candidate,final:last.final,report})||
+         canonical(JSON.parse(read('completed.json')))!==canonical({kind:'controlled-codex-execution',binding,
+           rawSha256:files['stdout.ndjson']!.sha256,inputSha256:files['stdin.ndjson']!.sha256,
+           contractSha256:files['expected-requests.json']!.sha256,reconciledSha256:files['reconciled-tools.json']!.sha256,
+           finalAnswers:parsed.turns.map(t=>t.final),processExit:{code:0,signal:null}}))throw interruptedUnverified();
+      reason='formal_complete_batch_verification_required';
+    }
+    const wire=JSON.parse(turns.at(-1).params.input[0].text);
+    let request=wire.taskAndEvidence??wire;
+    if(request.phase==='continue-interrupted-verification'){
+      if(!prior)throw interruptedUnverified();
+      const saved=capturedRead(directory.slice(0,-'-continued'.length),prior)('stdin.ndjson');
+      const original=rpcFrames(saved).findLast(m=>m.method==='turn/start')?.params.input[0].text;
+      if(!original||hash(original)!==request.originalInputSha256)throw interruptedUnverified();
+      request=JSON.parse(original).taskAndEvidence;
+    }
+    const batch=request?.batch;
+    if(canonical(schema)===canonical(formalVerificationSchema)&&
+       (!batch||batch.candidate?.H!==binding.candidate.H||!Array.isArray(batch.findings)))throw interruptedUnverified();
     try{
       const report=JSON.parse(last.final.text);
       if(canonical(schema)===canonical(formalReviewSchema))
         validateFormalReview(report,binding.candidate.H,report?.reviewedInputSha256);
-      else validateFormalVerificationReport(report,binding.candidate.H,report?.batchSha256);
+      else if(!request.verificationFocus)validateFormalVerification(report,batch);
+      else{
+        const answer=validateFormalVerificationReport(report,binding.candidate.H,batch.sha256);
+        const required=new Set(batch.findings.map((f:{id:string})=>f.id));
+        if(answer.assessments.some(a=>!required.delete(a.id)&&!request.verificationFocus.carried.includes(a.id))||required.size)
+          throw new Error('formal_complete_batch_verification_required');
+      }
     }catch(e){
-      if(e instanceof Error&&e.message===boundary.reason)invalidText=last.final.text;
+      if(e instanceof Error&&e.message===reason)invalidText=last.final.text;
     }
     if(!invalidText)throw interruptedUnverified();
   }
@@ -373,9 +410,12 @@ const multi=(records:ReturnedStageCapture[],pending?:PendingStage)=>
 function checkEndedFormalReview(directory:string,stage:PendingStage,workspace:string,executable:string,refused:boolean|'invalid'=false,earlier:ReturnedStageCapture[]=[]){
   const checked=multi(earlier,stage)?inspectHistory(directory,earlier,stage):null;
   const original=checked?.directory??earlier[0]?.stage.directory??stage.directory;
-  const files=refused==='invalid'?readCaptureGapOriginals(original,[...Object.keys(checked?.files??{}),...reviewOriginalFiles,...rejectedFiles],checked?.files):
+  const count=checked?.history.local.length??earlier.length+1;
+  const rejection=refused==='invalid'&&factStage(stage.key)&&!lstatSync(join(original,'native-boundary-failure.json'),{throwIfNoEntry:false})?
+    closedVerificationFiles(count):rejectedFiles;
+  const files=refused==='invalid'?readCaptureGapOriginals(original,[...Object.keys(checked?.files??{}),...reviewOriginalFiles,...rejection],checked?.files):
     checked?.files??readCaptureGapOriginals(original,reviewOriginalFiles);
-  const {binding,launch,inputSha256,inputs,invalidText}=readEndedReviewOriginal(original,files,refused,checked?.history.local.length??earlier.length+1);
+  const {binding,launch,inputSha256,inputs,invalidText}=readEndedReviewOriginal(original,files,refused,count,false,checked?.history.prior.at(-1));
   if(!checked&&earlier.length)checkMaterialPrefix(directory,stage,earlier,{role:'reviewer',sessionId:binding.sessionId,inputs,files});
   if(binding.run!==directory||binding.workspace!==workspace||launch.command!==executable||inputSha256!==(stage.dispatch?.followupSha256??stage.inputSha256)||
      binding.inputManifestSha256!==stage.materialSha256||binding.candidate?.H!==stage.candidate.H||
@@ -979,10 +1019,10 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       }
       if((invalid||gap.reason==='native_model_cyber_policy_refused')&&unresolvedLane){
         const local=history?.local??lane.inputs;
-        const {binding,inputs}=readEndedReviewOriginal(original,lane.files,invalid?'invalid':true,local.length);
+        const {binding,inputs}=readEndedReviewOriginal(original,lane.files,invalid?'invalid':true,local.length,false,history?.prior.at(-1));
         if(binding.run!==directory||binding.sessionId!==lane.sessionId||canonical(local)!==canonical(inputs)||
            canonical(Object.keys(lane.files).sort())!==canonical([...reviewOriginalFiles,
-             ...(invalid?rejectedFiles:[]),...(history?.prior.length?['implementation-resume.json']:[])].sort()))
+             ...(invalid?(lane.files['native-boundary-failure.json']?rejectedFiles:closedVerificationFiles(local.length)):[]),...(history?.prior.length?['implementation-resume.json']:[])].sort()))
           throw interruptedUnverified();
       }
       if(gap.failedPeerPrompt!==undefined&&lane.role==='verifier_impact'){

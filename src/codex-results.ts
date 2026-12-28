@@ -181,10 +181,11 @@ export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconcil
     const end = bytes.indexOf(10, offset);
     if (end < 0) { invalid('trailing_incomplete_frame'); break; }
     const line = bytes.subarray(offset, end); offset = end + 1;
-    // In a resumed formal review, thread/read can return several MiB of
-    // completed investigation. Only the bound history reply gets this allowance.
+    // On a bound resume only, thread/read may carry several MiB of
+    // history. It cannot establish a new turn or supply a final answer.
     const largeHistory=line.length>1024*1024;
-    if(largeHistory&&!(binding.nativeResumeReplyId&&binding.role==='reviewer'&&binding.candidate.kind==='github-pr')){
+    if(largeHistory&&(binding.nativeResumeReplyId===undefined||
+      binding.candidate.kind!=='local-git'&&!(binding.role==='reviewer'&&binding.candidate.kind==='github-pr'))){
       invalid('result_frame_limit');break;
     }
     let m: any;
@@ -192,7 +193,7 @@ export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconcil
     catch { invalid('invalid_result_json_or_utf8'); break; }
     frames++;
     if (!object(m)) { invalid('invalid_result_message'); continue; }
-    if(largeHistory&&(m.method||!Number.isSafeInteger(m.id)||m.result?.thread?.id!==binding.threadId||
+    if(largeHistory&&(Object.hasOwn(m,'method')||Object.hasOwn(m,'error')||!Number.isSafeInteger(m.id)||m.result?.thread?.id!==binding.threadId||
        m.result.thread.sessionId!==binding.sessionId||!Array.isArray(m.result.thread.turns))){
       invalid('result_frame_limit');break;
     }

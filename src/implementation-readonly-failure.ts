@@ -16,7 +16,7 @@ import {projectModelTestResult,projectTestPlan} from './project-repair.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {implementationChoice,implementationTools,verifyImplementationModel} from './implementation-ai.js';
 import {codexThreadChoice,codexTurnChoice,modelChoice,checkMetadataModelRequests} from './ai-execution.js';
-import {assertFixedWorkspaceSnapshot,readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
+import {assertFixedWorkspaceSnapshot,checkSupplementSetups,readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import {exactKeys} from './authority-contract.js';
 import {assertRejectedEditInventory,checkRejectedProjectEdit,rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
 type Row=Record<string,any>;
@@ -96,7 +96,7 @@ function trailingPartialFinal(received:Row[],binding:Row){
  }
  return {index,evidence:{itemId:item.id,deltaCount:deltas.length}};
 }
-async function digests(directory:string){const files:Record<string,string>={};let total=0;const walk=async(d:string)=>{for(const e of await readdir(d,{withFileTypes:true})){const path=join(d,e.name);if(e.isSymbolicLink())fail('unsafe_original');if(e.isDirectory()){if(d===directory&&e.name==='failure-close')continue;await walk(path);}else{const b=await regular(path,implementationFileBytes(path,32*1024*1024));if((total+=b.length)>128*1024*1024+implementationOutputBytes)fail('evidence_limit');files[path]=hash(b);}}};await walk(directory);return files;}
+async function digests(directory:string,verifiedSupplement=false){const files:Record<string,string>={};let total=0;const walk=async(d:string)=>{for(const e of await readdir(d,{withFileTypes:true})){const path=join(d,e.name);if(e.isSymbolicLink())fail('unsafe_original');if(e.isDirectory()){if(d===directory&&(e.name==='failure-close'||verifiedSupplement&&e.name==='supplement-recovery'))continue;await walk(path);}else{const b=await regular(path,implementationFileBytes(path,32*1024*1024));if((total+=b.length)>128*1024*1024+implementationOutputBytes)fail('evidence_limit');files[path]=hash(b);}}};await walk(directory);return files;}
 async function childrenEnded(directory:string,dataDirectories:ReadonlySet<string>){
  if(await exists(join(directory,'launch.json'))){if(!await exists(join(directory,'process.json'))||processState((await json(join(directory,'process.json'))).pid)!=='ended')fail('child_active_or_unknown');}
  for(const e of await readdir(directory,{withFileTypes:true})){if(e.isSymbolicLink())fail('unsafe_original');const path=join(directory,e.name);if(e.isDirectory()&&e.name!=='failure-close'&&!dataDirectories.has(path))await childrenEnded(path,dataDirectories);}
@@ -447,7 +447,12 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  const indexSha256=hash(await regular(join(workspace,'.git','index'),8*1024*1024));
  const current=await tree(workspace,true,true),changed=changedWorkspacePaths(initial,current,grant);
  await checkRepairIndex(workspace,op,changed,current,undefined,'verify-matching',true);
- const files=await digests(op);
+ const prepared=ordinarySupplement&&options.retained?s.supplementRecovery:undefined;
+ if(prepared){
+   const setups=checkSupplementSetups(prepared.ref,prepared.setupDigests??[]);
+   for(const path of setups.prior)await verifyImplementationModel(request,plan,manifest,path,true,prepared.ref);
+ }
+ const files=await digests(op,!!prepared);
  for(const path of [fixed.path,plan.grant,plan.project.testPlan,join(workspace,'.git','tongxu-managed.json'),join(workspace,'.git','config')])
   files[path]=hash(await regular(path,implementationFileBytes(path,32*1024*1024)));
  const record={schemaVersion:1,failureKind:endedNativeTimeout,operationRoot:op,operation:s.operation,

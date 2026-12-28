@@ -4,7 +4,7 @@ import {promisify} from 'node:util';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {gitReadOnly,regular,treeHash,safeEnv,projectPathWritable,orderedProjectTree,projectWorkspaceFileLimit,type Tree,type ProjectFiles} from './repair-workspace.js';
+import {gitReadOnly,regular,treeHash,safeEnv,projectPathWritable,orderedProjectTree,projectWorkspaceTreeLimit,projectWorkspaceFileLimit,type Tree,type ProjectFiles} from './repair-workspace.js';
 import {replacementText,projectReplacement,rejectedProjectEditReply,implementationEditProfile,type EditProfile} from './repair-edits.js';
 import {implementationTools} from './implementation-ai.js';
 const exec=promisify(execFile);
@@ -94,7 +94,35 @@ export async function verifyImplementationEdits(state:any,plan:any,manifest:any,
 }
 
 /** Observe registered new paths, including retained move targets, without touching the index. */
-export async function retainedProjectAdditions(workspace:string,operation:string,H0:string,scope:ProjectFiles,profile?:EditProfile){
+export async function retainedProjectAdditions(workspace:string,operation:string,H0:string,scope:ProjectFiles,profile?:EditProfile,native=false){
+ if(native){
+  // Native edits have no host write receipts. Limit this observation to
+  // safe, nonignored untracked files, including plain rename destinations.
+  const managed=JSON.parse((await regular(join(workspace,'.git','tongxu-managed.json'))).toString());
+  if(managed.kind!=='owned-project-workspace'||managed.initialH!==H0||
+     await gitReadOnly(workspace,['rev-parse','HEAD'])!==H0)throw new Error('implementation_initial_tree_changed');
+  const untracked=async()=>new TextDecoder('utf8',{fatal:true}).decode((await exec('/usr/bin/git',
+    ['--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,
+     'ls-files','-z','--others','--exclude-standard'],
+    {env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},encoding:'buffer',timeout:15000,maxBuffer:8*1024*1024})).stdout);
+  const names=await untracked(),paths=names.split('\0').filter(Boolean);
+  if(paths.length>2048)throw new Error('repair_workspace_limit');
+  const entries:Tree=Object.create(null);
+  let bytes=0,incomplete=false;
+  for(const path of paths){
+   if(!projectPathWritable(scope,path)){incomplete=true;continue;}
+   const file=join(workspace,path);
+   try{
+    const data=await regular(file,projectWorkspaceFileLimit);
+    if((bytes+=data.length)>projectWorkspaceTreeLimit){incomplete=true;break;}
+    const text=new TextDecoder('utf8',{fatal:true}).decode(data);
+    entries[path]={text,bytes:data.length,sha256:hash(data),executable:(await lstat(file)).mode&0o111};
+   }catch{incomplete=true;}
+  }
+  const result=await additionDiff(workspace,entries,incomplete);
+  if(names!==await untracked())throw new Error('implementation_native_git_capture_changed');
+  return result;
+ }
  const calls=join(operation,'calls'),names=await readdir(calls).catch(error=>{
   if(error.code==='ENOENT')return [];
   throw error;
@@ -140,18 +168,21 @@ export async function retainedProjectAdditions(workspace:string,operation:string
   }
  };
  await checkRemoved();
+ const result=await additionDiff(workspace,Object.fromEntries(Object.entries(expected).filter(([path])=>!Object.hasOwn(initial,path))));
+ await checkRemoved();
+ return result;
+}
+async function additionDiff(workspace:string,entries:Tree,incomplete=false){
  const additions:string[]=[],diffs:string[]=[];
- let incomplete=false;
- for(const [path,entry] of Object.entries(expected)){
-  if(Object.hasOwn(initial,path))continue;
+ for(const [path,entry] of Object.entries(entries)){
   try{
    const full=join(workspace,path);
    const digest=async()=>hash(await regular(full,projectWorkspaceFileLimit));
    const mode=async()=>(await lstat(full)).mode&0o111;
    if(await digest()!==entry.sha256||await mode()!==entry.executable){incomplete=true;continue;}
    // An addition already present in the index is covered by the main diff.
-   if((await exec('/usr/bin/git',['--literal-pathspecs','-C',workspace,'ls-files','--',path],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0'}})).stdout)continue;
-   const diff=await exec('/usr/bin/git',['-C',workspace,'diff','--no-index','--no-ext-diff','--no-textconv','--binary','--','/dev/null',path],
+   if(await gitReadOnly(workspace,['ls-files','-z','--',path]))continue;
+   const diff=await exec('/usr/bin/git',['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,'diff','--no-index','--no-ext-diff','--no-textconv','--binary','--','/dev/null',path],
     {env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0'},timeout:15000,maxBuffer:2*1024*1024}).catch(error=>{
      if(error.code===1&&typeof error.stdout==='string')return {stdout:error.stdout as string};
      throw error;
@@ -163,6 +194,5 @@ export async function retainedProjectAdditions(workspace:string,operation:string
    incomplete=true;
   }
  }
- await checkRemoved();
  return {additions,diff:diffs.join(''),...(incomplete?{incomplete:true as const}:{})};
 }

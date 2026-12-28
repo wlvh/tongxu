@@ -3,6 +3,7 @@ import {controlledSourceOperationMatches} from './resource-contract.js';
 import {actualMergeSubject,type ActualMergePacket} from './actual-merge-evidence.js';
 import {installRecompositionTestGuards} from './recomposition-test-guards.js';
 import {exactKeys,isAuthorityDigest,scopeBodyHash,type ScopeBody} from './authority-contract.js';
+import {registeredNativeReceiver} from './receiver-native.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
 import {FormalReviews,type FormalDeliveryCheckpoint,type FormalDeliveryReview} from './formal-review-store.js';
 import {compositionReviewReports,compositionReviewStores,requireReceiverFormalCheckpoint,type FormalCompositionReference,type FormalCompositionReview,type ReceiverFormalCheckpoint,type ReceiverFormalReview} from './formal-composition-delivery.js';
@@ -243,11 +244,15 @@ export class QueueStore {
       const saved=report?q.compositionReviewState(item,report.packet):
         q.holdingCompositionReview(item)??q.compositionReviewState(item,current);
       if(operation&&!saved?.result&&!saved?.partial)throw new Error('report_not_found');
-      let state='waiting',reason:string|undefined,originalsVerified=false;
+      let state='waiting',reason:string|undefined,originalsVerified=false,turns:CompositionReviewPartial['turns'];
+      let heldFindings:CompositionReviewResult['unresolvedFindings'];
       if(saved?.result&&(operation||!saved.stopped&&saved.result.approved)){
         try{
-          const original=await readCompositionReviewOriginal(saved.record);
-          if(original&&canonical(original.result)===canonical(saved.result)){original.assertOriginals();originalsVerified=true;}
+          const original=await readCompositionReviewOriginal(saved.record,q);
+          if(original&&canonical(original.archived)===canonical(saved.result)){
+            original.assertOriginals();turns=original.turns;originalsVerified=true;
+            if(saved.result.approved&&!original.result.approved)heldFindings=original.result.unresolvedFindings;
+          }
         }catch{/* The saved reports stay readable even if the capture cannot be verified. */}
       }
       if(operation&&saved?.partial)try{
@@ -261,6 +266,7 @@ export class QueueStore {
       else if(saved?.result&&saved.record.plan.packet!==current)state='historical';
       else if(saved?.partial?.unjudged){state='needs_evidence';reason=saved.partial.unjudged.reason;}
       else if(saved&&!saved.result)state='pending_or_unknown';
+      else if(heldFindings?.length){state='needs_evidence';reason='formal_composition_review_prior_blockers';}
       else if(saved?.result&&!saved.result.approved)state='needs_evidence';
       else try{
         if(saved&&!originalsVerified)throw new Error('formal_composition_review_originals_unavailable');
@@ -288,7 +294,8 @@ export class QueueStore {
         stopped:saved?.stopped??false,reports};
       const {record,result,partial}=saved!;
       return {...status,operation,packet:record.plan.packet,subject:record.material.orderedComposition!.subject,
-        originalsVerified,workSha256:record.workSha256,result,...(partial?{partialReview:partial.review,...(partial.unjudged?{partialUnjudged:partial.unjudged}:{}),...(partial.turns?{partialTurns:partial.turns}:{})}:{})};
+        originalsVerified,workSha256:record.workSha256,result,...(turns?{turns}:{}),...(heldFindings?{heldFindings}:{}),
+        ...(partial?{partialReview:partial.review,...(partial.unjudged?{partialUnjudged:partial.unjudged}:{}),...(partial.turns?{partialTurns:partial.turns}:{})}:{})};
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
   }
   static async observeCompositionReviewOwner(directory:string,item:string,prefix:string){
@@ -719,6 +726,22 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       ...(partial?{partial:JSON.parse(this.blob(JSON.parse(partial.data).sha256).toString()) as CompositionReviewPartial}:{}),
       result:last?JSON.parse(this.blob(JSON.parse(last.data).sha256).toString()) as CompositionReviewResult:null};
   }
+  priorCompositionReviews(plan:CompositionReviewPlan){
+    const previous:CompositionReviewState[]=[];
+    let packet=plan.packet;
+    for(;;){
+      const current=this.packet(packet),revision=parse(current,'summary').compositionReviewRequirements;
+      if(!revision)return previous;
+      const prior=revision.previousPacket;
+      const state=Number.isSafeInteger(prior)&&prior>0&&prior<packet?this.compositionReviewState(plan.item,prior):null;
+      if(current.item!==plan.item||!state||state.record.operation!==revision.previousOperation||
+         state.record.plan.subjectSha256!==plan.subjectSha256||state.holdsTarget||!state.result&&!state.partial&&!state.unstarted)
+        throw new Error('formal_composition_review_original_changed');
+      if(state.partial)this.assertCompositionPartial(state.record,state.partial);
+      previous.push(state);
+      packet=prior;
+    }
+  }
   holdingCompositionReview(item:string):CompositionReviewState|null{
     const row=this.db.prepare(`SELECT o.packet FROM claims c JOIN operations o ON o.id=c.operation AND o.generation=c.generation
       WHERE o.item=? AND o.status='complete' AND json_extract(o.result,'$.status')='evaluated' AND json_extract(o.result,'$.receiver') IS NULL
@@ -863,19 +886,22 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         throw new Error('formal_composition_review_stopped_or_unresolved');
       const dispatches=(this.db.prepare("SELECT data FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id").all(operation) as Row[])
         .map(row=>JSON.parse(row.data));
-      const {review,materialSha256}=partial,turns=partial.turns??[{seat:'correctness',phase:'initial',materialSha256,review}];
+      const {review,materialSha256}=partial,turns=partial.turns??(review?[{seat:'correctness',phase:'initial',materialSha256,review}]:[]);
       const unjudged=partial.unjudged;
       const expected=[...turns,...(unjudged?[unjudged]:[])].map(({seat})=>({seat,workSha256:record.workSha256}));
+      const primaryRefused=unjudged?.seat==='correctness',firstRefused=primaryRefused&&turns.length===0;
       const onlyPrimary=!!unjudged&&turns.length===1;
       if(canonical(dispatches)!==canonical(expected)||materialSha256!==hash(canonical(record.material))||
-         unjudged&&(plan.peer.tool!=='agy'||!partial.turns||unjudged.seat!=='impact'||unjudged.sessionId===review.sessionId||
-           !unjudged.sessionId||!isAuthorityDigest(unjudged.inputSha256)||!isAuthorityDigest(unjudged.rawSha256)||
-           !['native_model_refused','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(unjudged.reason)||
-           (unjudged.reason==='native_model_refused')!==!!unjudged.refusal||
+         unjudged&&(!partial.turns||!unjudged.sessionId||!isAuthorityDigest(unjudged.inputSha256)||!isAuthorityDigest(unjudged.rawSha256)||
+           (primaryRefused?unjudged.reason!=='native_model_cyber_policy_refused'||!unjudged.refusal||onlyPrimary||
+             !firstRefused&&unjudged.sessionId!==review?.sessionId:
+             plan.peer.tool!=='agy'||unjudged.seat!=='impact'||unjudged.sessionId===review?.sessionId||
+             !['native_model_refused','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(unjudged.reason)||
+             (unjudged.reason==='native_model_refused')!==!!unjudged.refusal)||
            !!unjudged.refusal&&hash(unjudged.refusal)!==unjudged.rawSha256)||
-         turns[0]?.seat!=='correctness'||turns[0].phase!=='initial'||turns[0].materialSha256!==materialSha256||
-         canonical(turns[0].review)!==canonical(review)||partial.turns&&!onlyPrimary&&(turns[1]?.seat!=='impact'||turns[1].phase!=='initial'||
-          turns[1].materialSha256!==materialSha256||turns[1].review.sessionId===review.sessionId)||
+         (firstRefused?!!review:!review||turns[0]?.seat!=='correctness'||turns[0].phase!=='initial'||turns[0].materialSha256!==materialSha256||
+           canonical(turns[0].review)!==canonical(review)||partial.turns&&!onlyPrimary&&(turns[1]?.seat!=='impact'||turns[1].phase!=='initial'||
+           turns[1].materialSha256!==materialSha256||turns[1].review.sessionId===review.sessionId))||
          turns.filter(({phase})=>phase==='exchange').length>1||turns.some(turn=>
            turn.review.company!==(turn.seat==='correctness'?'OpenAI':independentPeerCompany(plan.peer.tool))||!turn.review.sessionId||
            turn.review.reportSha256!==hash(canonical(validateFormalReview(turn.review.report,record.material.head,turn.materialSha256)))))
@@ -1675,7 +1701,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const source=this.reviewSource(op.id,finding===undefined&&requireCurrent),r=source.receiver;
       if(!r.controllerReturned||r.judgment.verdict!=='RETURN_FOR_WORK')throw new Error('conditional_entry_complete_return_required');
       if(finding===undefined){if(r.subject)throw new Error('conditional_entry_individual_return_required');matches.push({kind:'individual',operation:op.id,item:itemId,packet:op.packet,candidate:source.candidate,context:source.context,judgmentId:r.judgmentId,bindingHash:r.bindingHash,executionKind:r.executionKind});continue;}
-      const completed=r.blobs?.['completed.json'];if(!completed)throw new Error('integration_member_final_original_required');const receipt=JSON.parse(this.blob(completed.sha256).toString());
+      const receipt=this.receiverFinal(r,'integration_member_final_original_required');
       if(!integration)throw new Error('integration_member_original_return_required');
       if(typeof receipt.finalText!=='string'||receipt.inputSha256!==r.inputSha256)throw new Error('integration_member_final_original_changed');
       if(requireCurrent){
@@ -1775,7 +1801,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private integrationMemberSource(p:IntegrationMemberReturn):IntegrationMemberSource{
     const parent=this.reviewSource(p.reception.operation,true),r=parent.receiver,op=this.receiverOperation(p.reception.operation).op,packet=this.packet(op.packet),integration=this.integrationMaterial(packet,true,p.reception.operation),member=this.item(p.member.item),memberPacket=this.packet(p.member.packet),e=this.packetEvidence(memberPacket),summary=this.effectiveSummary(member,memberPacket);
     if(op.status!=='complete'||!r.controllerReturned||r.judgment.verdict!=='RETURN_FOR_WORK'||op.packet!==p.reception.packet||r.bindingHash!==p.reception.bindingHash||r.judgmentId!==p.reception.judgmentId||r.inputSha256!==p.reception.inputSha256||!integration||integration.id!==p.integration||r.integrationSha256!==integration.sha256||r.judgment.consumedIntegration!==integration.sha256)throw new Error('integration_member_original_return_required');
-    const completed=r.blobs?.['completed.json'];if(!completed)throw new Error('integration_member_final_original_required');const receipt=JSON.parse(this.blob(completed.sha256).toString());if(typeof receipt.finalText!=='string'||hash(receipt.finalText)!==p.reception.finalSha256||receipt.inputSha256!==p.reception.inputSha256)throw new Error('integration_member_final_original_changed');
+    const receipt=this.receiverFinal(r,'integration_member_final_original_required');if(typeof receipt.finalText!=='string'||hash(receipt.finalText)!==p.reception.finalSha256||receipt.inputSha256!==p.reception.inputSha256)throw new Error('integration_member_final_original_changed');
     const selected=integration.source.composition.subject.members[p.member.index],c=e.manifest.candidate;
     if(!selected||selected.manifestHash!==p.member.manifestSha256||selected.candidate.H!==p.member.H||selected.candidate.B!==p.member.B||['repository','pr','H','B','targetRef'].some(k=>selected.candidate[k]!==c[k])||memberPacket.item!==member.id||member.current_packet!==memberPacket.id||memberPacket.fingerprint!==p.member.fingerprint||member.observation_conflict||!this.receiverCandidateCurrent(member)||summary.composition||this.integrationRecords(fn=>fn()).candidateProducer(c))throw new Error('integration_member_current_exact_source_required');
     if(canonical(e.context)!==canonical(parent.context)||hash(canonical(e.context.scope))!==p.scopeSha256||hash(canonical(e.context.arrangement))!==p.arrangementSha256)throw new Error('integration_member_scope_or_arrangement_changed');
@@ -2145,7 +2171,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(kind==='receive'){
       if(stage.phase!=='returned'&&!stage.invalidResult)throw new Error('original_resource_execution_still_unknown');
       const originals=Object.fromEntries(Object.entries(stage.blobs??{}).map(([name,ref]:[string,any])=>[name,{sha256:hash(this.blob(ref.sha256)),bytes:ref.bytes}]));
-      if(!originals['completed.json']||!originals['exit.json']||!originals['stdout.ndjson']||!originals['capture-status.json'])throw new Error('resource_execution_capture_missing');
+      const native=registeredNativeReceiver(stage,sha=>this.blob(sha));
+      if((!native&&!originals['completed.json'])||!originals['exit.json']||!originals['stdout.ndjson']||!originals['capture-status.json'])throw new Error('resource_execution_capture_missing');
       if(!['fixture','native_capture'].includes(stage.executionKind))throw new Error('resource_execution_kind_unknown');state=stage.invalidResult?'failed':'completed';executionKind=stage.executionKind==='fixture'?'fixture':'external';
       proof={operation,authorityIntent:action.requestId,source:'verified_receiver_capture',bindingHash:stage.bindingHash,inputSha256:stage.inputSha256,state,originals};
     }else{
@@ -2422,7 +2449,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const source=this.reviewSource(operation,current),{op,receiver:r}=this.receiverOperation(operation),state=this.publicationHistory(operation);
     if(op.status!=='complete'||r?.phase!=='returned'||!r.controllerReturned||r.executionKind!=='native_capture'||r.judgment.verdict!=='RETURN_FOR_WORK'||!state.prepared||state.prepared.bindingHash!==r.bindingHash||state.document.judgment!=='RETURN_FOR_WORK'||state.document.inputSha256!==r.inputSha256)throw new Error('publication_return_complete_original_required');
     for(const original of this.publicationReturnOriginals(operation))requirePublicationProcessEnded(original.registered.pid,original.registered.identity);
-    const completed=r.blobs['completed.json'];if(!completed)throw new Error('publication_return_final_original_required');const receipt=JSON.parse(this.blob(completed.sha256).toString());
+    const receipt=this.receiverFinal(r,'publication_return_final_original_required');
     if(typeof receipt.finalText!=='string'||receipt.inputSha256!==r.inputSha256)throw new Error('publication_return_final_original_changed');
     return {operation,item:op.item,packet:op.packet,candidate:source.candidate,context:source.context,judgment:r.judgment,fullFinal:receipt.finalText,fullFinalSha256:hash(receipt.finalText),inputSha256:r.inputSha256,bindingHash:r.bindingHash,publication:{id:state.document.publicationId,planSha256:state.prepared.planSha256,documentSha256:state.prepared.documentSha256,comment:state.stages.comment.verified.remote,status:state.stages.status.verified.remote,governance:state.plan.governance?'recorded_governed_plan':'historical_unprofiled',remoteSource:'original_verified_readback',liveRemoteAtRoleSend:false}};
   },id=>this.publicationReturnOriginals(id),(task,link)=>this.taskLinkRecords(fn=>fn()).material(task,link));}
@@ -2968,6 +2995,24 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if (!op) throw new Error('operation_not_found');
     const result = parse(op, 'result'); return { op, result, receiver: result?.receiver };
   }
+  static async observeReceiverRefusalState(directory:string,operation:string){
+    const q=await this.connect(directory,true);
+    try{
+      q.db.exec('BEGIN');
+      const state=q.receiverState(operation),r=state.receiver;
+      const archived=r?.phase==='closed_unresolved'&&!r.invalidResult?
+        registeredNativeReceiver(r,sha=>q.blob(sha),undefined,'refusal'):null;
+      return {state,archived};
+    }
+    finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  private receiverFinal(r:Row,missing:string){
+    const native=registeredNativeReceiver(r,sha=>this.blob(sha));
+    if(native)return native;
+    const completed=r.blobs?.['completed.json'];
+    if(!completed)throw new Error(missing);
+    return JSON.parse(this.blob(completed.sha256).toString());
+  }
   receiverState(id: string): Row {
     this.requireReceiverMode();
     const read=()=>{
@@ -3166,7 +3211,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if (op.status === 'complete') return { operation: id, duplicate: true, ...this.currentReceiverResult(op, result) };
       if (op.status !== 'receiving' || (!judgment && !closeSource)) throw new Error('receiver_completion_unverified');
       this.receiverClaim(op); this.packetEvidence(this.packet(op.packet));
-      if (invalid && (judgment || closeSource !== 'verified_completed_invalid_judgment' || !['receiver_final_binding_or_judgment_invalid','receiver_invalid_json','receiver_prerequisite_not_consumed','receiver_integration_not_consumed','receiver_member_refutation_not_consumed','receiver_formal_composition_not_consumed'].includes(invalid.reason) || JSON.parse(originals['completed.json']?.toString() ?? '{}').finalText !== invalid.finalText || JSON.parse(originals['capture-status.json']?.toString() ?? '{}').status !== 'complete')) throw new Error('receiver_invalid_completion_proof_missing');
+      if (invalid && (judgment || closeSource !== 'verified_completed_invalid_judgment' || !['receiver_final_binding_or_judgment_invalid','receiver_invalid_json','receiver_prerequisite_not_consumed','receiver_integration_not_consumed','receiver_member_refutation_not_consumed','receiver_formal_composition_not_consumed'].includes(invalid.reason) || (registeredNativeReceiver(receiver,sha=>this.blob(sha),originals)??JSON.parse(originals['completed.json']?.toString() ?? '{}')).finalText !== invalid.finalText || JSON.parse(originals['capture-status.json']?.toString() ?? '{}').status !== 'complete')) throw new Error('receiver_invalid_completion_proof_missing');
       if (invalid) originals = { ...originals, 'invalid-final.txt': Buffer.from(invalid.finalText) };
       const blobs: Record<string, Row> = {};
       for (const [name, bytes] of Object.entries(originals)) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {verifiedRepairBasis,verifiedRepairScope,dualFormalBatch,formalBatch,formalReviewNext,formalSynthesisNext,formalDisagreements,sameFormalCandidate,validateFormalReview,validateFormalVerification,type FormalReview} from '../../src/formal-review-contract.js';
+import {dualReviewDecision,verifiedRepairBasis,verifiedRepairScope,dualFormalBatch,formalBatch,formalReviewNext,formalSynthesisNext,formalDisagreements,sameFormalCandidate,validateFormalReview,validateFormalVerification,type FormalReview} from '../../src/formal-review-contract.js';
 const candidate={repository:'fixture/review',pr:7,H:'a'.repeat(40),B:'b'.repeat(40),target:'main',requirementsSha256:'c'.repeat(64)},input='d'.repeat(64);
 const report=(extra:Partial<FormalReview>={}):FormalReview=>({candidateH:candidate.H,reviewedInputSha256:input,verdict:'PASS',report:'Explicit protocol fixture, no real review.',findings:[],coverageGaps:[],ownerQuestions:[],...extra});
 for(const findings of [[],[{id:'P2',priority:2 as const,description:'Recorded optional concern',evidence:['fixture:caller']}]] )test('complete direct formal PASS ends without verification or repair: '+findings.length,()=>{
@@ -16,6 +16,17 @@ test('all P0/P1 enter one immutable batch and each independent verification must
  const fact={candidateH:candidate.H,batchSha256:batch.sha256,report:'Fact counterevidence is not permission to skip impact.',assessments:batch.findings.map(f=>({id:f.id,decision:'refuted' as const,report:'Actual controlled fixture evidence',evidence:['fixture:probe']}))};
  assert.equal(validateFormalVerification(fact,batch).assessments.length,2);assert.throws(()=>validateFormalVerification({...fact,assessments:fact.assessments.slice(0,1)},batch),/complete_batch/);assert.throws(()=>validateFormalVerification({...fact,assessments:[fact.assessments[0],fact.assessments[0]]},batch),/complete_batch/);
  const impact={...fact,assessments:fact.assessments.map(a=>({...a,decision:'confirmed' as const}))};assert.deepEqual(formalDisagreements(fact,impact),['F1','F2']);assert.equal(formalSynthesisNext(fact,['F1','F2'],2),'exchange_evidence');assert.equal(formalSynthesisNext(fact,['F1','F2'],3),'needs_evidence');assert.equal(formalSynthesisNext(fact,[],0),'reviewer_refutation_conclusion');assert.equal(formalSynthesisNext(impact,[],0),'authorized_fix');assert.throws(()=>formalSynthesisNext(fact,[],4),/exchange_bound/);
+});
+test('a replacement pair must verify unresolved blockers from earlier sessions on this exact candidate',()=>{
+ const original=report({verdict:'REWORK_REQUIRED',findings:[{id:'old',priority:1,description:'Previous objection',evidence:['sample.js']}]});
+ const stage={key:'round-1/correctness-initial',candidate,materialSha256:input};
+ const stages=[{stage,returned:{result:original}},
+   {stage:{...stage,key:'round-1/impact-exchange'},returned:{result:{report:original}}},
+   {stage:{...stage,key:'round-2/correctness-material-2'},returned:{result:original}}];
+ const run=()=>dualReviewDecision({candidate,material:{sha256:input}},[report()],[report()],{round:3,stages});
+ assert.deepEqual(run().batch?.findings.map(f=>f.id),['correctness:old','impact:old']);
+ stage.materialSha256='e'.repeat(64);
+ assert.throws(run,/formal_original_reviews_required/);
 });
 test('H, B, target and adopted requirements changes each invalidate the previous formal candidate',()=>{
  for(const change of [{H:'e'.repeat(40)},{B:'e'.repeat(40)},{target:'release'},{requirementsSha256:'f'.repeat(64)}])assert.equal(sameFormalCandidate(candidate,{...candidate,...change}),false);
