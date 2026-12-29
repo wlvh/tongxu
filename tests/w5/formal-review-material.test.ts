@@ -210,3 +210,23 @@ test('both review inputs bind a candidate-specific reference without inlining or
  await writeFile(path,raw+' ');
  await assert.rejects(formalReviewMaterial({...request,reviewEvidence}),/review_evidence_changed/);
 });
+
+test('mandatory diff attachments leave an independently bounded allowance for requested source ranges',async t=>{
+ const {objects,git,request}=await fixture(t);
+ const paths=Array.from({length:18},(_,i)=>'fixture-'+i+'.txt');
+ const text=('x'.repeat(99)+'\n').repeat(4900);
+ for(const name of paths)await writeFile(join(objects,name),text);
+ git(['add','.']);git(['-c','user.name=test','-c','user.email=test@localhost','commit','-m','large sources']);
+ const B=git(['rev-parse','HEAD']);
+ // Seven large replacements, with eighteen readable files.
+ for(const name of paths.slice(0,7))await writeFile(join(objects,name),text.replaceAll('x','y'));
+ git(['add','.']);git(['-c','user.name=test','-c','user.email=test@localhost','commit','-m','change large sources']);
+ const current=git(['rev-parse','HEAD']);
+ const bytes=execFileSync('/usr/bin/git',['diff','--no-ext-diff','--no-textconv','--no-renames','--full-index','--binary',B,current,'--'],{cwd:objects,maxBuffer:18*1024*1024});
+ const pages={diffs:[{from:B,to:current,bytes:bytes.length,sha256:hash(bytes)}],sources:[]};
+ const run=(version:4|5,count:number)=>continueReviewPages(objects,current,pages,
+   {coverageGaps:paths.slice(0,count).map(p=>'source:'+p)},async()=>({coverageGaps:[] as string[]}),version,undefined,true);
+ await assert.rejects(run(4,5),/formal_material_page_budget/);
+ await run(5,5);
+ await assert.rejects(run(5,18),/formal_material_page_budget/);
+});

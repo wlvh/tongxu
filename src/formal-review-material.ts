@@ -10,6 +10,7 @@ import {formalMaterialPageTurns,isReviewPageRequest,validateFormalCandidate,type
 export {isReviewPageRequest} from './formal-review-contract.js';
 const exec=promisify(execFile);
 type File={path:string;revision:'base'|'head';object:string;mode:string;sha256:string;bytes:number;text:string};
+export type ReviewEvidence={path:string;sha256:string};
 export type FormalMaterialRequest={objects:string;candidate:FormalCandidate;issue:{number:number;body:string;url:string};adoptedScope:unknown;requiredPaths:string[];contextPaths:string[];sourceEvidence?:unknown;reviewEvidence?:ReviewEvidence;originalBase?:string};
 
 const inlineLimit=2*1024*1024;
@@ -29,8 +30,8 @@ const changedPaths=async(objects:string,from:string,to:string)=>decode(await git
 type SourceReference={path:string;H:string;object:string;mode:string;sha256:string;bytes:number};
 type DiffReference={from:string;to:string;sha256:string;bytes:number};
 export type ReviewPages={diffs:DiffReference[];sources:SourceReference[]};
-export type ReviewPageQueue=2|3|4;
-export const currentReviewPageQueue=4;
+export type ReviewPageQueue=2|3|4|5;
+export const currentReviewPageQueue=5;
 export const primaryReviewPageFile='primary-review-page.json';
 export const nativeReviewBatchBytes=2*1024*1024;
 const sourceReference=({text,...ref}:SourceReference&{text:string})=>ref;
@@ -209,6 +210,10 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
     }
   }
   await flush();
+  // With fixed local attachments, mandatory diff delivery and additional
+  // reads have separate byte budgets. Never reset the shared turn count.
+  // Older queues and inline protocols retain their original combined cap.
+  if(nativeBatches&&version>=5)wireBytes=0;
   if(version===1){
     // Old captures request one offset from the latest reply at a time.
     const seen=new Set<string>();
@@ -231,7 +236,7 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
   for(const request of pending.values()){
     const page=await readRequest(request);
     markDelivered(request,page.nextOffset);
-    if(version===4&&'object' in page){
+    if(version>=4&&'object' in page){
       const range=canonical([page.H,page.path,page.object,page.mode,page.sha256,page.offset,page.nextOffset]);
       if(supplied.has(range))continue;
       supplied.add(range);
@@ -240,12 +245,6 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
   }
   return result;
 }
-
-/** Supply the complete PR diff and changed source regardless of the later
- * writable repair subset. Git objects are immutable reads, never a checkout or
- * developer's uncommitted working tree. Unsupported/oversize inputs fail rather
- * than silently dropping files from a purported complete review. */
-export type ReviewEvidence={path:string;sha256:string};
 
 // External review evidence is read only from the operator's registered
 // manifest, never from paths suggested in the diff or by a reviewer.
@@ -267,6 +266,10 @@ export async function checkReviewEvidence(candidate:FormalCandidate,ref:ReviewEv
   }
 }
 
+/** Supply the complete PR diff and changed source regardless of the later
+ * writable repair subset. Git objects are immutable reads, never a checkout or
+ * developer's uncommitted working tree. Unsupported/oversize inputs fail rather
+ * than silently dropping files from a purported complete review. */
 export async function formalReviewMaterial(request:FormalMaterialRequest){
   const {candidate,issue,adoptedScope,originalBase}=request;validateFormalCandidate(candidate);
   if(resolve(request.objects)!==request.objects||await realpath(request.objects)!==request.objects||!Number.isSafeInteger(issue.number)||issue.number<1||typeof issue.body!=='string'||!issue.body.trim()||issue.body.length>128000||issue.url!==`https://github.com/${candidate.repository}/issues/${issue.number}`||candidate.requirementsSha256!==hash(canonical({issue,adoptedScope})))throw new Error('formal_requirements_or_source_binding_invalid');
