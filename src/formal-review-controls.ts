@@ -915,7 +915,8 @@ export class FormalReviewControls{
         report:delivered?stage.returned.result:null};
      }
      if(owned)return {owned,formalRepair:true,ready:false,successful:false,issue:entry.issue.number,H1:s.request.candidate.H,endedRepair:undefined,
-      reason:fixes.length?'formal_repair_supplement_next_checkpoint':'formal_repair_supplement_waiting_checkpoint',
+      reason:fixes.some(f=>f.stage.key.endsWith('/fix-supplement'))||s.terminal?'formal_repair_supplement_waiting_release':
+        fixes.length?'formal_repair_supplement_next_checkpoint':'formal_repair_supplement_waiting_checkpoint',
       operation:s.operation,delivered:false,adopted:false,coveringCandidate:null};
      if(receivedId&&!currentRepair&&s.terminal?.result.fix?.H1&&s.terminal.result.fix.H1!==s.request.candidate.H)
        currentRepair=await this.currentRepairHandoff(q,s,requests,entry,source,conflictingRepair(),supplement);

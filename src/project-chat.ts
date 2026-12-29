@@ -1,3 +1,4 @@
+import type {FormalProjectWork,FormalRepairInboxItem} from './formal-repair-inbox.js';
 import {DatabaseSync} from 'node:sqlite';
 import {lstatSync,realpathSync,renameSync} from 'node:fs';
 import {writeFile} from 'node:fs/promises';
@@ -110,6 +111,8 @@ export class ProjectChat{
     try{
       if(!(db.prepare('PRAGMA table_info(task_supplement_groups)').all() as Row[]).some(column=>column.name==='coordination'))
         db.exec('ALTER TABLE task_supplement_groups ADD COLUMN coordination TEXT');
+      if(!(db.prepare('PRAGMA table_info(task_supplement_repair_inboxes)').all() as Row[]).some(column=>column.name==='selection'))
+        db.exec('ALTER TABLE task_supplement_repair_inboxes ADD COLUMN selection TEXT');
       db.exec('COMMIT');
     }catch(error){db.exec('ROLLBACK');db.close();throw error;}
     return new ProjectChat(structuredClone(config),db,read,verify,supplements,work);
@@ -484,23 +487,94 @@ export class ProjectChat{
     return this.targetSupplements(scope,target).filter(row=>!row.cancelled&&row.compiled&&this.inRepairInbox(row.id))
       .map(row=>({id:row.id,compiled:row.compiled as string,text:this.supplementText(row)}));
   }
+  private repairCandidates(scope:ProjectChatScope,target:SupplementTarget,operation:string,round:number,recheck:string[],settled:string[]){
+    if(this.compiledRepairSupplements(scope,target).some(row=>!settled.includes(row.compiled)))
+      throw new Error('formal_repair_supplement_ordinary_active_or_unknown');
+    const binding=canonical({account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId,target});
+    const previous=this.db.prepare('SELECT * FROM task_supplement_repair_inboxes WHERE operation=? AND round=?').get(operation,round) as Row|undefined;
+    if(previous&&previous.target!==binding)throw new Error('formal_repair_inbox_binding_changed');
+    const rows=this.targetSupplements(scope,target);
+    const selected=previous?(JSON.parse(previous.requests) as string[]).map(id=>{
+      const row=rows.find(r=>r.id===id);
+      if(!row||row.cancelled)throw new Error('formal_repair_inbox_binding_changed');
+      return row;
+    }):rows.filter(row=>!row.cancelled&&!row.compiled&&(recheck.includes(row.id)||!this.inRepairInbox(row.id)));
+    const items:RepairInboxItem[]=selected.map(row=>({requestId:row.id,originalRequestId:row.original_id??row.id,
+      text:this.supplementText(row),receivedAt:row.created_at}));
+    return {binding,previous,items};
+  }
+  // Resolve approval outside SQLite. Reserve only what can actually be
+  // dispatched, and only if the same ordered originals are still available.
+  async reviewedRepairInbox(scope:ProjectChatScope,work:FormalProjectWork,operation:string,round:number,recheck:string[],settled:string[],
+    approved:(item:RepairInboxItem)=>Promise<FormalRepairInboxItem['revision']>,fits?:(items:FormalRepairInboxItem[])=>boolean,prior:FormalRepairInboxItem[]=[]){
+    const {items,previous}=this.repairCandidates(scope,work.target,operation,round,recheck,settled);
+    const reviewed:FormalRepairInboxItem[]=[];
+    if(previous?.selection){
+      // If the queue was closed between reserving and sealing, the saved
+      // revision must still have its original approval. A later approval of
+      // an unrevised item belongs to the next checkpoint.
+      for(const item of JSON.parse(previous.selection).items as FormalRepairInboxItem[]){
+        if(item.revision&&canonical(await approved(item))!==canonical(item.revision))
+          throw Error('formal_repair_inbox_binding_changed');
+      }
+    }else{
+      for(const item of items){
+        if(reviewed.length===32)break;
+        const revision=await approved(item);
+        const old=prior.find(p=>p.requestId===item.requestId);
+        if(old&&(item.originalRequestId!==old.originalRequestId||item.text!==old.text||item.receivedAt!==old.receivedAt))
+          throw Error('formal_repair_inbox_binding_changed');
+        if(recheck.includes(item.requestId)&&(!revision||old?.revision?.inputSha256===revision.inputSha256))continue;
+        const next=revision?{...item,revision}:item;
+        const batch=[...reviewed,next];
+        if(!this.fitsInbox(work,round,batch)||fits&&!fits(batch)){
+          if(!reviewed.length)throw Error('project_supplement_context_limit');
+          break;
+        }
+        reviewed.push(next);
+      }
+    }
+    return this.transaction(()=>{
+      const live=this.repairCandidates(scope,work.target,operation,round,recheck,settled);
+      if(live.previous?.selection){
+        const saved=JSON.parse(live.previous.selection);
+        if(previous?.selection&&previous.selection!==live.previous.selection||
+           canonical(saved.work)!==canonical(work)||canonical(saved.items.map(({revision,...item}:FormalRepairInboxItem)=>item))!==canonical(live.items)||
+           !this.fitsInbox(work,round,saved.items))throw Error('formal_repair_inbox_binding_changed');
+        return saved.items as FormalRepairInboxItem[];
+      }
+      if(canonical(live.items.slice(0,items.length))!==canonical(items))throw Error('formal_repair_inbox_binding_changed');
+      if(live.previous){
+        // An old id-only reservation may include unchanged rechecks. It
+        // cannot be truncated or made to cover a different set of originals.
+        if(items.some(item=>!recheck.includes(item.requestId)&&!reviewed.some(r=>r.requestId===item.requestId)))
+          throw Error('formal_repair_inbox_binding_changed');
+        return reviewed;
+      }
+      this.reserveInbox(operation,round,live.binding,reviewed,canonical({work,items:reviewed}));
+      return reviewed;
+    });
+  }
+  private fitsInbox(work:FormalProjectWork|undefined,round:number,items:FormalRepairInboxItem[]){
+    const receipts=items.map(({revision,...item})=>item);
+    return items.length<=32&&Buffer.byteLength(canonical(receipts))<=192*1024&&
+      (!work||Buffer.byteLength(canonical({work,round,items}))<=512*1024);
+  }
+  private reserveInbox(operation:string,round:number,binding:string,items:RepairInboxItem[],selection:string|null){
+    this.db.prepare('INSERT INTO task_supplement_repair_inboxes (operation,round,target,requests,selection) VALUES (?,?,?,?,?)')
+      .run(operation,round,binding,canonical(items.map(item=>item.requestId)),selection);
+  }
   repairInbox(scope:ProjectChatScope,target:SupplementTarget,operation:string,round:number,recheck:string[]=[],settled:string[]=[]):RepairInboxItem[]{
     return this.transaction(()=>{
-      if(this.compiledRepairSupplements(scope,target).some(row=>!settled.includes(row.compiled)))
-        throw new Error('formal_repair_supplement_ordinary_active_or_unknown');
-      const selection=canonical({account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId,target});
-      const previous=this.db.prepare('SELECT target,requests FROM task_supplement_repair_inboxes WHERE operation=? AND round=?').get(operation,round) as Row|undefined;
-      if(previous&&previous.target!==selection)throw new Error('formal_repair_inbox_binding_changed');
-      const rows=this.targetSupplements(scope,target);
-      const selected=previous?(JSON.parse(previous.requests) as string[]).map(id=>{
-        const row=rows.find(r=>r.id===id);
-        if(!row||row.cancelled)throw new Error('formal_repair_inbox_binding_changed');
-        return row;
-      }):rows.filter(row=>!row.cancelled&&!row.compiled&&(recheck.includes(row.id)||!this.inRepairInbox(row.id)));
-      const inbox=selected.map(row=>({requestId:row.id,originalRequestId:row.original_id??row.id,text:this.supplementText(row),receivedAt:row.created_at}));
-      if(inbox.length>32||Buffer.byteLength(canonical(inbox))>192*1024)throw new Error('project_supplement_context_limit');
-      if(!previous)this.db.prepare('INSERT INTO task_supplement_repair_inboxes VALUES (?,?,?,?)').run(operation,round,selection,canonical(inbox.map(item=>item.requestId)));
-      return inbox;
+      const {previous,binding,items}=this.repairCandidates(scope,target,operation,round,recheck,settled);
+      if(previous)return items;
+      const selected:RepairInboxItem[]=[];
+      for(const item of items){
+        if(!this.fitsInbox(undefined,round,[...selected,item]))break;
+        selected.push(item);
+      }
+      this.reserveInbox(operation,round,binding,selected,null);
+      return selected;
     });
   }
   private inRepairInbox(id:string){
@@ -688,10 +762,12 @@ export class ProjectChat{
         if(current.cancelled||current.compiled)throw new Error('project_supplement_original_changed');
         if(this.inRepairInbox(row.id)){
           const binding=canonical({account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId,target});
-          const latest=endedRepair?.published
+          const latestForTarget=this.db.prepare('SELECT operation,round,selection IS NOT NULL AS fixed FROM task_supplement_repair_inboxes WHERE target=? ORDER BY rowid DESC LIMIT 1').get(binding);
+          const afterSameRepair=endedRepair&&latestForTarget?.fixed&&latestForTarget.operation===endedRepair.operation+'/after-repair'&&latestForTarget.round===endedRepair.round;
+          const latest=endedRepair?.published||afterSameRepair
             ?this.db.prepare(`SELECT operation,round FROM task_supplement_repair_inboxes,json_each(requests)
               WHERE target=? AND json_each.value=? ORDER BY task_supplement_repair_inboxes.rowid DESC LIMIT 1`).get(binding,row.id)
-            :this.db.prepare('SELECT operation,round FROM task_supplement_repair_inboxes WHERE target=? ORDER BY rowid DESC LIMIT 1').get(binding);
+            :latestForTarget;
           const proof=endedRepair?[endedRepair,...(endedRepair.published?.ancestors??[])]:[];
           if(typeof latest?.round!=='number'||typeof latest.operation!=='string'||
              !proof.some(step=>step.round===latest.round&&(latest.operation===step.operation||latest.operation===step.operation+'/after-repair')))

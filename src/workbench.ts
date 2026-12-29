@@ -242,7 +242,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     const secretary=plan.secretary?await SecretaryControls.load(plan.secretary.path,plan.secretary.sha256,p.sources,selectedSources):null;
     const returns=plan.returnControls?await ReturnControls.load(plan.returnControls.path,plan.returnControls.sha256,p.sources,selectedSources):null;
     const scope=contactContext?.scope;
-    const readInbox:ReadRepairInbox|undefined=scope&&p.projectSecretary?async(work,operation,round,H,executionKind,recheck)=>{
+    const readInbox:ReadRepairInbox|undefined=scope&&p.projectSecretary?async(work,operation,round,H,executionKind,recheck,fits,prior)=>{
       if(work.account!==scope.account.id||work.repository!==scope.repository.id||work.nodeId!==scope.repository.nodeId)
         throw new Error('formal_original_project_work_changed');
       const chat=await openProjectChat(),compiled=chat.compiledRepairSupplements(scope,work.target);
@@ -254,12 +254,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           if(result.ordinaryRepairSettled&&result.coveringCandidate===H)settled.push(row.compiled);
         }
       }
-      const receipts=chat.repairInbox(scope,work.target,operation,round,recheck,settled);
-      return Promise.all(receipts.map(async receipt=>{
-        const approved=await approvedSupplement(scope,{repository:scope.repository.fullName,target:work.target,H1:H,
-          requestId:'supplement-'+receipt.requestId,text:receipt.text},executionKind,undefined,true);
-        return {...receipt,...(approved?{revision:approved}:{})};
-      }));
+      return chat.reviewedRepairInbox(scope,work,operation,round,recheck??[],settled,async receipt=>
+        (await approvedSupplement(scope,{repository:scope.repository.fullName,target:work.target,H1:H,
+          requestId:'supplement-'+receipt.requestId,text:receipt.text},executionKind,undefined,true))??undefined,fits,prior);
     }:undefined;
     const formal=plan.formalReview?await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,p.sources,selectedSources,dependencies?.formalSourceReader,verify,project,readPreferences,readInbox,
       scope&&p.projectWork?async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement):undefined,

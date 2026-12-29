@@ -1001,3 +1001,89 @@ test('offline stop-work uses the selected project and the saved secretary reques
     requestId:q.requestId,text:q.question},original:{requestId:originalId,linked:false}}]]);
   assert.equal(f.offlineChecks(),0);assert.deepEqual(await f.logs(),[]);
 });
+
+for(const scenario of ['late','revision','65','long','seal'] as const)
+test('two formal repair checkpoints retain every shared member across conversations: '+scenario,async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-checkpoints-')));
+  const scope={account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/repo'}} as Parameters<ProjectChat['list']>[0];
+  const targets=['A','B'].map(source=>({source,requestId:randomUUID(),task:'task-'+source,operation:randomUUID()}));
+  const work=targets.map(target=>({id:randomUUID(),account:7,repository:1,nodeId:'R_1',target}));
+  const verified=new Set<string>(),started=new Set<string>(),reviewed=new Set<string>();
+  const open=()=>ProjectChat.open({root,codexExecutable:process.execPath,disabledMcpServers:[],allowedInstructionSources:[],
+    timeoutMs:3000,billing:'existing_subscription_only',executionKind:'fixture'},async()=>assert.fail(),async()=>{},{
+    targets:async()=>({supplementTargets:targets.map(target=>({...target,title:target.task}))}),registered:async()=>true,
+    read:async(_s,_target,compiled,_text,id)=>({successful:verified.has(id!),ready:!compiled,resumable:false}),
+    work:async(_s,_target,id,_text,check)=>{
+      check();assert.ok(!started.has(id));started.add(id);return id;
+    },cancel:async()=>assert.fail(),
+    group:{state:async()=>({state:'awaiting_requirements'}),review:async()=>assert.fail(),verify:async()=>assert.fail()}
+  });
+  let chat=await open();
+  t.after(async()=>{await chat.drain();await rm(root,{recursive:true,force:true});});
+  const requests=new Map<number,string>(),originals:string[]=[];
+  const add=async(n:number)=>{
+    // Each shared request has one receipt per worker. Spread requests over
+    // separate conversations, including 32 receipts on each worker.
+    const key=Math.floor(n/(scenario==='long'?4:12));
+    if(!requests.has(key))requests.set(key,randomUUID());
+    const requestId=randomUUID(),text=scenario==='long'?'测'.repeat(8150):String(n).padStart(2,'0');
+    const body={conversationId:requests.get(key),requestId,text,targets};
+    await chat.receiveSupplement(scope,body);
+    await chat.receiveSupplement(scope,body);
+    originals.push(requestId);
+  };
+  const {freezeRepairInbox,readRepairInbox}=await import('../../src/formal-repair-inbox.js');
+  const batch=async(index:number,after=false,recheck:string[]=[])=>{
+    const owner=work[index]!,key=owner.id+(after?'/after-repair':'');
+    return chat.reviewedRepairInbox(scope,owner,key,1,recheck,[],async row=>{
+      reviewed.add(row.requestId);
+      if(scenario!=='seal'&&!(scenario==='revision'&&after&&row.originalRequestId===originals[0]))return;
+      return {inputSha256:hash(row.requestId),reviewRun:hash(row.requestId),requirement:row.text,
+        acceptance:scenario==='seal'?Array.from({length:12},()=> 'a'.repeat(2048)):['this requirement'],replies:[],
+        validation:{description:'current revision',script:'process.exit(0)'}};
+    });
+  };
+  const n=scenario==='long'?8:scenario==='65'?65:32;
+  for(let i=0;i<n;i++)await add(i);
+  for(const index of [0,1]){
+    const owner=work[index]!,dir=join(root,owner.id);await mkdir(dir);
+    const [first,racing]=await Promise.all([batch(index),batch(index)]);
+    assert.deepEqual(first,racing);
+    if(scenario==='seal')assert.ok(first.length>0&&first.length<32);
+    else assert.equal(first.length,scenario==='long'?7:32);
+    assert.deepEqual(first.map(row=>row.originalRequestId),originals.slice(0,first.length));
+    await freezeRepairInbox(dir,1,owner,first);
+    assert.deepEqual(await readRepairInbox(dir,1,owner),first);
+    assert.deepEqual(await batch(index),first);
+    if(index===0&&(scenario==='late'||scenario==='revision'))await add(32);
+    await chat.drain();chat=await open();
+    assert.deepEqual(await batch(index),first);
+    reviewed.clear();
+    const recheck=first.filter(row=>!row.revision).map(row=>row.requestId);
+    const second=await batch(index,true,recheck);
+    assert.ok(recheck.every(r=>reviewed.has(r)));
+    if(scenario==='revision'){
+      assert.deepEqual(second.map(row=>row.originalRequestId),[originals[0],originals[32]]);
+      assert.equal(second[0]?.requestId,first[0]?.requestId);assert.ok(second[0]?.revision);
+      await assert.rejects(chat.reviewedRepairInbox(scope,owner,owner.id+'/after-repair',1,recheck,[],async()=>undefined),
+        /formal_repair_inbox_binding_changed/);
+    }else assert.deepEqual(second.map(row=>row.originalRequestId),originals.slice(first.length,first.length+32));
+    assert.deepEqual(await batch(index,true,recheck),second);
+    if(scenario==='65'){
+      const remaining=chat.supplementGroup(scope,originals[64]!)!.members.find(member=>canonical(member.target)===canonical(owner.target))!;
+      assert.ok(![...first,...second].some(row=>row.requestId===remaining.id));
+      const ids=[...first,...second].map(row=>row.requestId);
+      for(const id of ids.slice(0,-1))verified.add(id);
+      await chat.processSupplements(scope,owner.target,true,remaining.id);
+      assert.equal(started.size,index);
+      verified.add(ids.at(-1)!);
+      // Only this member has cleared its own predecessors. A simultaneous
+      // wake-up and explicit Continue must admit one ordinary operation.
+      await Promise.all([chat.processSupplements(scope,owner.target,true,remaining.id),chat.processSupplements(scope,owner.target)]);
+      assert.ok(started.has('supplement-'+remaining.id));assert.equal(started.size,index+1);
+      await chat.drain();chat=await open();
+      await chat.processSupplements(scope,owner.target,true,remaining.id);
+      assert.equal(started.size,index+1);
+    }
+  }
+});

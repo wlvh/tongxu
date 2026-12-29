@@ -27,7 +27,7 @@ import type {FormalReviews,FormalStage} from './formal-review-store.js';
 import {observeRepeatedPeer,observeRepeatedInitialReview,observeInterruptedAgyPermission,observeInterruptedFormalReview,proveInvalidFormalReview,proveRefusedFormalReview,proveUnsentFormalReviewer,readClosedAgyReplyWithoutJudgment,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
-import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
+import {supplementPlanBytes,readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
 import type {RepairPlan} from './repair.js';
 import {regular,exists,tree,treeHash,git,gitReadOnly,checkRepairIndex,acquireWorkspace,releaseWorkspace,RepairTools,commitScopedCandidate,processState,ownedProcessGroupEnded,type Grant,type Lease} from './repair-workspace.js';
 import {prepareProjectRepair,testProject,continueProjectTest,projectTestPlan,projectModelTestResult,bindProjectTestToCandidate,reconcileProjectTests,type ProjectRequest,type ProjectContract} from './project-repair.js';
@@ -436,9 +436,15 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const prior=await readRepairInbox(this.directory,this.round,work,checkpoint);
   if(prior)return prior;
   if(!read)throw new Error('formal_repair_inbox_unavailable');
-  const recheck=previous.filter(item=>!item.revision).map(item=>item.requestId),suffix=checkpoint==='after-repair'?'/after-repair':'';
-  const current=await read(work,this.operation+suffix,this.round,this.request.candidate.H,this.request.executionKind,recheck);
-  return freezeRepairInbox(this.directory,this.round,work,current.filter(item=>!recheck.includes(item.requestId)||item.revision),checkpoint);
+  const recheck=previous.map(item=>item.requestId),suffix=checkpoint==='after-repair'?'/after-repair':'';
+  const adopted=(this.material.sourceEvidence as Row)?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;
+  const base=await projectTestPlan(this.plan!.project!);
+  const current=await read(work,this.operation+suffix,this.round,this.request.candidate.H,this.request.executionKind,recheck,
+    items=>Buffer.byteLength(supplementPlanBytes(base.plan,formalRepairRevisions(adopted,[...previous,...items])))<=1024*1024,previous);
+  return freezeRepairInbox(this.directory,this.round,work,current.filter(item=>{
+    const old=previous.find(p=>p.requestId===item.requestId);
+    return !old||item.revision&&old.revision?.inputSha256!==item.revision.inputSha256;
+  }),checkpoint);
  }
  async admitRepairRevisions(inbox:FormalRepairInboxItem[]){
   const prior=(this.material.sourceEvidence as Row)?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;

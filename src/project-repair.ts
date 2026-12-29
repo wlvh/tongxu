@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { hash, privateDirectory } from './snapshot.js';
 import { save } from './live-process.js';
 import { git, gitReadOnly, checkRepairIndex, projectFilePath, mutateGit, regular, exists, tree, treeHash, localCandidate, processState, projectTestNamespace, projectFileMovesVersion, projectWorkspaceFileLimit, type Grant, type Tree } from './repair-workspace.js';
-import { parsePlan, fingerprint } from './verification.js';
+import { projectPlanBatches, fingerprint } from './verification.js';
 import { validateDependencies, dependencyDigest } from './sandbox.js';
 import { DockerRuntime, failedDockerObservation, reconcileDocker,type DockerStartGate } from './docker-sandbox.js';
 import { samples, canonical } from './comparison.js';
@@ -73,7 +73,8 @@ async function selectMaterialView(workspace:string,p:ProjectContract,mutate:(arg
 export async function projectTestPlan(p: Pick<ProjectContract,'testPlan'|'testPlanSha256'> & Partial<Pick<ProjectContract,'generatedDirectories'|'dependencyHash'>>) {
   const bytes = await regular(p.testPlan);
   if (hash(bytes) !== p.testPlanSha256) throw new Error('project_test_plan_changed');
-  const plan = parsePlan(JSON.parse(bytes.toString()));
+  const batches=projectPlanBatches(JSON.parse(bytes.toString()));
+  const plan={...batches[0]!,tools:batches.flatMap(batch=>batch.tools)};
   if (plan.schemaVersion !== 2 || !plan.executor) throw new Error('project_test_requires_registered_docker');
   const writes=plan.tools.map(tool=>tool.writableOutputs??[]);
   if(writes.some(paths=>!validProjectOutputDirectories(paths)))throw new Error('unregistered_project_output_write');
@@ -84,7 +85,7 @@ export async function projectTestPlan(p: Pick<ProjectContract,'testPlan'|'testPl
   const dependencies = await validateDependencies(plan.dependencyDirectory);
   const dependencyHash=await dependencyDigest(dependencies);
   if (p.dependencyHash!==undefined&&dependencyHash!==p.dependencyHash)throw new Error('project_dependencies_changed');
-  return { plan, bytes, dependencies, dependencyHash, generatedDirectories };
+  return { plan, batches, bytes, dependencies, dependencyHash, generatedDirectories };
 }
 // A separate Docker output mount would hide these candidate files, even
 // when the Git tree and both host-side copies agree.
@@ -167,7 +168,7 @@ export async function prepareProjectRepair(configPath: string, requestPath: stri
   const a = r.authorization;
   if (!a || typeof a.source !== 'string' || !a.source.trim() || typeof a.allowRepair !== 'boolean' || typeof a.allowReconcileEnded !== 'boolean' || !Number.isInteger(a.maxRepairRounds) || a.maxRepairRounds < (purpose===true&&r.findings.length===0?0:1) || a.maxRepairRounds > 3) throw new Error('project_authorization_required');
   const testBytes = await regular(r.testPlan); if (hash(testBytes) !== r.testPlanSha256) throw new Error('project_test_plan_changed');
-  const test = parsePlan(JSON.parse(testBytes.toString()));
+  const test = projectPlanBatches(JSON.parse(testBytes.toString()))[0]!;
   if (test.schemaVersion !== 2 || !test.executor) throw new Error('project_test_requires_registered_docker');
   const dependencyHash = await dependencyDigest(await validateDependencies(test.dependencyDirectory));
   if(r.dependencyHash!==undefined&&r.dependencyHash!==dependencyHash)throw new Error('project_dependencies_changed');
@@ -426,7 +427,10 @@ async function runProjectTestInput(workspace:string,directory:string,p:ProjectCo
   preparation?.requestRuntime();
   const runtime = await DockerRuntime.prepare(fixed.plan.executor, join(directory, 'runtime'),startGate,prepared.priorObservation), tools = [];
   let executionHealthy = true;
-  for (const [index, tool] of fixed.plan.tools.entries()) {
+  // All batches share the registered environment and the ordered test
+  // receipts. Never start a later batch if an earlier tool failed.
+  registered: for (const batch of fixed.batches) for (const tool of batch.tools) {
+    const index=tools.length;
     let observed: unknown[] = [];
     const currentInput = await fingerprint(work, Object.keys(current), entries => { observed = entries; }), currentDependencies = await dependencyDigest(fixed.dependencies);
     if (currentInput !== pre || currentDependencies !== p.dependencyHash || separateMount&&treeHash(await tree(executionWork,true,false,!!fixed.dependencies))!==inputHash) {
@@ -456,7 +460,7 @@ async function runProjectTestInput(workspace:string,directory:string,p:ProjectCo
       sampleSet = samples(value, tool.expectedSampleIds, executionHealthy && r.exitCode === 0);
     }
     tools.push({ id: tool.id, argv: tool.argv, status: r.status, exitCode: r.exitCode, inputUnchanged, dependenciesUnchanged, generatedArtifacts, registeredSampleIds: tool.expectedSampleIds ?? [], ...(sampleSet ? { sampleSet } : {}), stdout: r.stdout.toString().slice(0, 16000), stderr: r.stderr.toString().slice(0, 16000), stdoutSha256: hash(r.stdout), stderrSha256: hash(r.stderr), dockerRecordSha256: hash(r.record) });
-    if (!executionHealthy || r.exitCode !== 0) break;
+    if (!executionHealthy || r.exitCode !== 0) break registered;
   }
   if (treeHash(await tree(workspace, true, p.nativeWorkingTree)) !== inputHash) throw new Error('repair_workspace_changed_during_tests');
   const passed = executionHealthy && tools.length === fixed.plan.tools.length && tools.every(t => t.status === 'completed' && t.exitCode === 0 && (!t.sampleSet || t.sampleSet.complete && t.sampleSet.samples.every(s => s.status === 'ok')));

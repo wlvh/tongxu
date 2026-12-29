@@ -3671,12 +3671,16 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const fullTest=mode==='cold-mixed-test-recovery-full'||associated&&!unchanged;
  let ordinary:import('../../src/formal-project-work-tests.js').FormalWorkTest|undefined,workBinding:FormalCombinationBinding|undefined;
  const receipt=randomUUID(),newRequirement='check the returned tree';
- const readInbox:import('../../src/formal-repair-inbox.js').ReadRepairInbox=async(_work,id)=>followup&&id.endsWith('/after-repair')?[{
-    requestId:receipt,originalRequestId:receipt,text:newRequirement,receivedAt:new Date().toISOString(),
-    revision:{inputSha256:hash(receipt),reviewRun:randomUUID(),requirement:newRequirement,acceptance:[newRequirement],replies:[],
+ // A prepared test can also straddle the boundary of two registered
+ // supplement batches. These 16 were already adopted on the first turn.
+ const earlier=followup&&!unchanged?Array.from({length:16},()=>randomUUID()):[];
+ const readInbox:import('../../src/formal-repair-inbox.js').ReadRepairInbox=async(_work,id)=>
+   (id.endsWith('/after-repair')?followup?[receipt]:[]:earlier).map(requestId=>({
+    requestId,originalRequestId:requestId,text:newRequirement,receivedAt:new Date().toISOString(),
+    revision:{inputSha256:hash(requestId),reviewRun:randomUUID(),requirement:newRequirement,acceptance:[newRequirement],replies:[],
       validation:{description:newRequirement,script:"import fs from 'node:fs';if(!fs.readFileSync('sample.js','utf8').endsWith('"+
        (unchanged?'independent fix':'additional fix')+"'))throw Error('missing change')"}}
- }]:[];
+   }));
  const verifyWork=async(binding:FormalCombinationBinding,readTest?:boolean)=>{
    assert.deepEqual(binding,workBinding);return Object.assign(()=>{},readTest?{test:ordinary}:{});
  };
@@ -4589,7 +4593,10 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
              assert.equal(attached.tests.T,fix.tested.T);
              if(followup){
                assert.ok(extra.tests.passed);assert.equal(extra.tests.T,fix.tested.T);
-               assert.equal(extra.tests.tools[0].id,'supplement-'+hash(receipt).slice(0,20));
+               assert.deepEqual(extra.tests.tools.map((tool:{id:string})=>tool.id),
+                 [...earlier,receipt].map(id=>'supplement-'+hash(id).slice(0,20)));
+               const registered=JSON.parse(await readFile(extra.plan.project.testPlan,'utf8'));
+               assert.deepEqual([registered.tools,...registered.supplementBatches??[]].map(b=>b.length),unchanged?[1]:[16,1]);
                assert.equal(fix.report.report,unchanged?'local review fix':'supplement reviewed');
                assert.equal(original.at(-1).key,'round-1/fix-supplement');
              }

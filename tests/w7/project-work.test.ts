@@ -194,8 +194,31 @@ test('published repair planning reads the tested Git successor and retains the o
    {...ended,published:{...published,previousH:'0'.repeat(40)}}),/formal_repair_supplement_current_base_required/);
  observedIssue={...issue,body:'Changed adopted issue'};
  await assert.rejects(controls.supplementPlanningInput(target,id,'late change',ended),/implementation_issue_source_changed/);
- const proof=await writePlan({schemaVersion:2,executor,tools:[fixedTest]});
  const amendment={inputSha256:'f'.repeat(64),reviewRun:'a'.repeat(64),validation:{description:'late check',script:'0'},requirement:'late change',acceptance:['late check runs'],replies:[]};
+ const {formalRepairSupplementDefinition,formalRepairRevisions}=await import('../../src/formal-repair-inbox.js');
+ const {parsePlan,projectPlanBatches}=await import('../../src/verification.js');
+ const previous=Array.from({length:16},(_,i)=>({requestId:randomUUID(),originalRequestId:randomUUID(),
+   revision:{...amendment,inputSha256:hash('reviewed '+i)}}));
+ const latest={revision:amendment,requestId:randomUUID(),originalRequestId:randomUUID(),text:'new',receivedAt:new Date().toISOString()};
+ const project={...original,protectedPaths:[],generatedDirectories:[],dependencyHash:null,
+   sourceCandidate:{kind:'local-git' as const,repository:'fixture/project',pr:null,H:H1,B:H0,target:'main'},materialPaths:[],contract:'fixture'};
+ for(const [prior,newly] of [[16,0],[17,0],[16,1]] as const){
+   const all=formalRepairRevisions(prior===16?previous:[...previous,latest],newly?[latest]:[]);
+   const def=await formalRepairSupplementDefinition(project,formal,all);
+   const raw=JSON.parse(def!.bytes),batches=projectPlanBatches(raw);
+   assert.deepEqual(batches.map(p=>p.tools.length),prior+newly===16?[16]:[16,1]);
+   assert.deepEqual(batches.flatMap(p=>p.tools.map(t=>t.id)),all.map(item=>'supplement-'+item.revision.inputSha256.slice(0,20)));
+   if(all.length===16)continue;
+   assert.throws(()=>parsePlan({schemaVersion:2,executor,tools:batches.flatMap(p=>p.tools)}),/invalid_test_plan/);
+   for(const invalid of [[raw.tools[0]],[],Array(17).fill(raw.tools[0]),[fixedTest]])
+     assert.throws(()=>projectPlanBatches({...raw,supplementBatches:[invalid]}));
+   const inherited=await writePlan(raw),extra={...amendment,inputSha256:hash('next ordinary receipt')};
+   const later=await supplementTestPlan(original,extra,inherited);
+   const receipt=projectPlanBatches(JSON.parse(later));
+   assert.deepEqual(receipt.map(p=>p.tools.length),[16,3]);
+   assert.equal(receipt[1]!.tools.at(-1)!.id,'supplement-'+extra.inputSha256.slice(0,20));
+ }
+ const proof=await writePlan({schemaVersion:2,executor,tools:[fixedTest]});
  const merged=JSON.parse(await supplementTestPlan(original,amendment,proof));
  assert.deepEqual(merged.tools.slice(0,2),[oldTest,fixedTest]);assert.equal(merged.executor.image,published.image);assert.equal(merged.tools.length,3);
  const replaces=[{ref:'work-acceptance@'+hash(canonical(oldTest)),retired:'The deadline is 24 hours',retained:['A works']}];

@@ -1,3 +1,4 @@
+import {supplementBatches,allProjectTools,projectPlanBatches} from './verification.js';
 import {programNames,type AIProgram} from './ai-programs.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {readdirSync} from 'node:fs';
@@ -79,7 +80,7 @@ type OrdinaryTestSource=Pick<ProjectRequest,'testPlan'|'testPlanSha256'|'depende
 async function ordinaryTestPlan(original:OrdinaryTestSource){
   const registered=await regular(original.testPlan).catch(()=>{throw new Error('implementation_original_plan_changed');});
   if(hash(registered)!==original.testPlanSha256)throw new Error('implementation_original_plan_changed');
-  const {tools:ordinaryTools,...ordinaryConfig}=JSON.parse(registered.toString());
+  const {tools:ordinaryTools,...ordinaryConfig}=allProjectTools(JSON.parse(registered.toString()));
   if(!Array.isArray(ordinaryTools)||!ordinaryTools.length||
      original.dependencyHash===undefined&&!ordinaryTools.some(tool=>ordinaryValidationId(tool.id)))throw new Error('project_supplement_validation_not_product_work');
   return {ordinaryTools:ordinaryTools as Row[],ordinaryConfig};
@@ -88,7 +89,7 @@ type FormalTestRef=PublishedRepairPredecessor['testPlans'][number];
 async function readFormalPlan(ref:FormalTestRef){
   const raw=await regular(ref.path).catch(()=>{throw new Error('formal_repair_supplement_evidence_missing');});
   if(hash(raw)!==ref.sha256)throw new Error('formal_repair_supplement_evidence_missing');
-  return JSON.parse(raw.toString());
+  return allProjectTools(JSON.parse(raw.toString()));
 }
 function ordinarySupplementExecutor(ordinaryConfig:Row,published?:PublishedRepairPredecessor){
   return parseDockerConfig({...ordinaryConfig.executor,...(published?{image:published.image}:{})});
@@ -143,7 +144,11 @@ export async function supplementTestPlan(original:OrdinaryTestSource,amendment:R
     }
   }
   const executor=ordinarySupplementExecutor(ordinaryConfig,published);
-  return canonical({...ordinaryConfig,executor,tools:[...tools,{id:supplementTestId(amendment),argv:[executor.node,'--input-type=module','--eval',amendment.validation.script],timeoutMs:30000}]});
+  const bytes=canonical({...ordinaryConfig,executor,...supplementBatches([...tools,{id:supplementTestId(amendment),
+    argv:[executor.node,'--input-type=module','--eval',amendment.validation.script],timeoutMs:30000}])});
+  if(Buffer.byteLength(bytes)>1024*1024)throw Error('project_supplement_context_limit');
+  projectPlanBatches(JSON.parse(bytes));
+  return bytes;
 }
 
 // The conversation and the registered combination both need the same

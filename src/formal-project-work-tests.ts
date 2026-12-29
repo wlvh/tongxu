@@ -2,7 +2,7 @@ import {canonical} from './comparison.js';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {hash} from './snapshot.js';
 import {regular} from './repair-workspace.js';
-import {parsePlan} from './verification.js';
+import {projectPlanBatches,allProjectTools,supplementBatches} from './verification.js';
 import {bindProjectTestToCandidate,projectModelTestResult,projectTestPlan,type ProjectContract} from './project-repair.js';
 import {readFailedValidationTests,type ValidationUse} from './implementation-validation.js';
 import {ordinaryValidationId,validationRef} from './project-work-contract.js';
@@ -44,13 +44,13 @@ export async function effectiveFormalWorkTest(work:FormalWorkTest|null|undefined
   if(!work)throw new Error('formal_project_work_test_replacement_unverified');
   const {bytes,plan}=await projectTestPlan({generatedDirectories:[],...work});
   // Filter original definitions before parsing can normalize their shape.
-  const original=JSON.parse(bytes.toString()) as {tools:typeof plan.tools};
+  const original=allProjectTools(JSON.parse(bytes.toString())) as {tools:typeof plan.tools};
   for(const ref of replacements)
     if(!original.tools.some(tool=>ordinaryValidationId(tool.id)&&validationRef(tool)===ref))
       throw new Error('formal_project_work_test_replacement_unverified');
   const tools=original.tools.filter(tool=>!replacements.includes(validationRef(tool)));
   if(!tools.length)return {test:null};
-  const effective=canonical({...original,tools}),testPlanSha256=hash(effective);
+  const effective=canonical({...original,...supplementBatches(tools)}),testPlanSha256=hash(effective);
   return {bytes:effective,test:{...work,testPlan:join(root,'work-test-plan-'+testPlanSha256+'.json'),testPlanSha256}};
 }
 
@@ -86,7 +86,8 @@ export function assertFormalTestPlan(ref:TestPlanRef,reason:string){
 export async function checkFormalWorkTests(independent:TestPlanRef,work:FormalWorkTest){
   const bytes=await regular(independent.testPlan).catch(()=>{throw new Error('formal_independent_test_plan_changed');});
   if(hash(bytes)!==independent.testPlanSha256)throw new Error('formal_independent_test_plan_changed');
-  const formal=parsePlan(JSON.parse(bytes.toString()));
+  const groups=projectPlanBatches(JSON.parse(bytes.toString()));
+  const formal={...groups[0]!,tools:groups.flatMap(p=>p.tools)};
   const {plan}=await projectTestPlan({generatedDirectories:[],...work}).catch(()=>{throw new Error('formal_project_work_test_plan_changed');});
   if(formal.schemaVersion!==2||canonical(formal.executor)!==canonical(plan.executor)||
      formal.dependencyDirectory!==plan.dependencyDirectory)

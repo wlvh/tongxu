@@ -1,3 +1,4 @@
+import {supplementBatches,projectPlanBatches} from './verification.js';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {exists,regular} from './repair-workspace.js';
@@ -19,7 +20,7 @@ export type PublishedHandoffProgress={liveOperation?:string;recovery?:
 export type PublishedSupplementCheck={target:SupplementTarget;requestId:string;text:string;ended:EndedRepairSupplement}&PublishedHandoffProgress;
 export type FormalRepairInboxItem=RepairInboxItem&{revision?:ReviewedSupplement};
 export type RepairCheckpoint='before-repair'|'after-repair';
-export type ReadRepairInbox=(work:FormalProjectWork,operation:string,round:number,H:string,executionKind:string,recheck?:string[])=>Promise<FormalRepairInboxItem[]>;
+export type ReadRepairInbox=(work:FormalProjectWork,operation:string,round:number,H:string,executionKind:string,recheck?:string[],fits?:(items:FormalRepairInboxItem[])=>boolean,prior?:FormalRepairInboxItem[])=>Promise<FormalRepairInboxItem[]>;
 const path=(directory:string,round:number,checkpoint:RepairCheckpoint)=>join(directory,'repair-inbox-'+round+(checkpoint==='after-repair'?'-after':'')+'.json');
 
 export async function readRepairInbox(directory:string,round:number,work:FormalProjectWork,checkpoint:RepairCheckpoint='before-repair',
@@ -77,9 +78,16 @@ export async function formalRepairSupplementDefinition(original:ProjectContract,
   if(expected&&(original.expectedImage&&original.expectedImage!==expected.imageId||
     !sameSupplementEnvironment(expected,{testPlanSha256:original.testPlanSha256,executor:plan.executor!,imageId:expected.imageId,dependencySha256:dependencyHash})))
     throw new Error('formal_project_work_test_environment_incompatible');
+  const bytes=supplementPlanBytes(plan,revisions);
+  if(Buffer.byteLength(bytes)>1024*1024)throw Error('project_supplement_context_limit');
+  projectPlanBatches(JSON.parse(bytes));
+  return {bytes,project:{...original,testPlan:path,testPlanSha256:hash(bytes),...(expected?{expectedImage:expected.imageId}:{})}};
+}
+
+// Used both when reserving the inbox and when writing its registered plan.
+export function supplementPlanBytes(plan:Awaited<ReturnType<typeof projectTestPlan>>['plan'],revisions:AdoptedRepairRevision[]){
   const tools=revisions.map(({revision})=>({
     id:repairSupplementTest(revision),argv:[plan.executor!.node,'--input-type=module','--eval',revision.validation.script],timeoutMs:30000
   }));
-  const bytes=canonical({...plan,tools});
-  return {bytes,project:{...original,testPlan:path,testPlanSha256:hash(bytes),...(expected?{expectedImage:expected.imageId}:{})}};
+  return canonical({...plan,...supplementBatches(tools)});
 }
