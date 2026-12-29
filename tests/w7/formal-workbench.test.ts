@@ -3361,7 +3361,12 @@ for(const scenario of ['pass','initial-dropped','page-dropped','initial-refuted'
      assert.equal(original.decision,refuted?'refuted':'needs_evidence');
      assert.ok(assessments.filter((f:any)=>f!==original).every((f:any)=>f.decision==='refuted'));
    }else assert.deepEqual(assessments.map((f:any)=>f.id),['correctness:F1','correctness:F2','impact:peer-finding']);
-   assert.equal(complete.result.exchangeRounds,refuted?1:3);
+   // Both seats agreed. Keep any missing evidence in the synthesis and
+   // verify that neither seat had to repeat its answers to retain the hold.
+   assert.equal(complete.result.exchangeRounds,1);
+   assert.deepEqual(stage('fact-1').result.assessments,[]);
+   assert.deepEqual(stage('impact-1').result.report.assessments,[]);
+   assert.deepEqual(complete.result.synthesis.assessments,assessments);
    const receptionPacket=f.q.formalReviews().currentSource(f.item).packet;
    if(refuted)assert.ok(f.q.formalDeliveryReview(f.item,receptionPacket,'fixture'));
    else assert.throws(()=>f.q.formalDeliveryReview(f.item,receptionPacket,'fixture'),/formal_delivery_review_required/);
