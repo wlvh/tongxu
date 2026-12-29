@@ -438,7 +438,10 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if(!read)throw new Error('formal_repair_inbox_unavailable');
   const recheck=previous.map(item=>item.requestId),suffix=checkpoint==='after-repair'?'/after-repair':'';
   const adopted=(this.material.sourceEvidence as Row)?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;
-  const base=await projectTestPlan(this.plan!.project!);
+  // A tool-based reviewer can reach this checkpoint before the first
+  // checkout. Prepare the same plan as factGate without taking its lease.
+  const {plan}=await this.projectPlan();
+  const base=await projectTestPlan(plan.project!);
   const current=await read(work,this.operation+suffix,this.round,this.request.candidate.H,this.request.executionKind,recheck,
     items=>Buffer.byteLength(supplementPlanBytes(base.plan,formalRepairRevisions(adopted,[...previous,...items])))<=1024*1024,previous);
   return freezeRepairInbox(this.directory,this.round,work,current.filter(item=>{
