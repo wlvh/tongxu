@@ -734,9 +734,8 @@ for(const mode of ['authorized','latest-test-failed','latest-test-missing','late
  if(!exitedWriter)assert.equal(checkedReadOnly,true);
  assert.equal(declared.includes('tongxu_rename_file'),permitted);
  const {freezeReceiverWorkflow}=await import('../../src/receiver.js');
- const receiver=await freezeReceiverWorkflow({...JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')),item:f.item},f.q,state.packet);
- assert.equal(receiver.workflowPrompt?.use,'integration_acceptance');
- assert.equal(receiver.workflowRevision,state.request.workflowReview.correctness.revision);
+ const plan=JSON.parse(await readFile(join(f.root,'plan.json'),'utf8'));
+ await assert.rejects(freezeReceiverWorkflow({...plan,item:f.item},f.q,state.packet),/formal_delivery_review_required/);
  if(mode==='fix-source-read-failed'){
    assert.equal(report.phase,'waiting');assert.equal(report.detail.reason,'fixture_original_source_unavailable');
    assert.equal(state.failedFix,undefined);assert.equal(state.terminal,null);
@@ -3724,6 +3723,10 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  const path=await host.nativeReviewWorkspace();
  assert.notEqual(path,f.entry.objects);
  assert.equal(await git(path,['rev-parse','HEAD']),f.live.candidate.H);
+ // This fixture has no provider subscription. Verify the refusal, then
+ // isolate the original independent Owner delegation checks below.
+ await assert.rejects(host.refresh(),/formal_subscription_original_unverified/);
+ const billing=t.mock.method(host as any,'ensureSubscription',async()=>{});
  const sourceRequests=AuthorityRecords.prototype.sourceRequests;
  const sources=t.mock.method(AuthorityRecords.prototype,'sourceRequests',function(this:AuthorityRecords,grant:string){
    if(grant===optional)throw new Error('fixture_repair_authority_source_unavailable');
@@ -3731,6 +3734,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  });
  await host.refresh();
  await host.renewOwnerSources();
+ assert.ok(billing.mock.callCount()>0);
  assert.deepEqual(sources.mock.calls.map(call=>call.arguments[0]),[receive.sha,receive.sha]);
  assert.deepEqual(await host.fixAvailable(),{available:false,reason:'fixture_repair_authority_source_unavailable'});
  assert.equal((await f.calls()).length,0);

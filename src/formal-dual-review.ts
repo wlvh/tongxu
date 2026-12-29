@@ -132,7 +132,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       params:{sessionId:kimi.session.sessionId}}))+1:0;
     return attachmentBytes<=nativeCaptureFileLimit&&sizes.every((bytes,i)=>bytes<=limitFor(files[i]!))&&
       (lane==='impact'?projected('stdin.ndjson'):size('impact','stdin.ndjson'))+peerClose<=nativeCaptureFileLimit&&
-      projected('stdout.ndjson')+replies<=limitFor('stdout.ndjson')&&
+      // LiveProcess.capture charges both output streams to the same limit.
+      projected('stdout.ndjson')+projected('stderr.txt')+replies<=limitFor('stdout.ndjson')&&
       sizes.reduce((total,bytes)=>total+bytes,replies+attachmentBytes)<=nativeTurnCaptureLimit+outputReserve&&
       localStreams.reduce((total,file)=>total+projected(file),replies+closureMetadataHeadroom+peerClose)+
         otherStreams.reduce((total,file)=>total+size(other,file),0)<=dualClosureLimit+2*outputReserve;

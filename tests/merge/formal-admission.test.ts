@@ -306,6 +306,8 @@ test('new reception uses the exact configured split review and retains its own a
   const template=JSON.parse(await readFile(join(delivery.root,'plan.json'),'utf8'));
   const frozen=await freezeReceiverWorkflow({...template,item:delivery.item},delivery.q,delivery.q.formalReviews().currentSource(delivery.item).packet);
   assert.equal(frozen.workflowPrompt?.revision,qualified.workflowRevision);
+  assert.equal(frozen.workflowPrompt?.use,'integration_acceptance');
+  assert.equal(frozen.workflowRevision,review.q.formalReviews().state(qualified.operation).request.workflowReview.correctness.revision);
   const receiver=await receive(delivery),received=await receiver.run();
   assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
   assert.equal(received.receiver.formalReview.operation,qualified.operation);
@@ -1815,7 +1817,8 @@ test('the reference behavior change waits for both exact group reports before in
     group.report.stages.map(s=>({sha256:s.tools[0]!.result!.sha256,observations:s.tools[0]!.sampleSet!})));
   assert.deepEqual(a[0].material.orderedComposition.subject.members,group.composition.subject.members);
   assert.equal(a[0].material.orderedComposition.git.verificationSha256,group.packet.reportHash);
-  assert.equal(a[1].peer.report,x.impact);assert.equal(b[1].peer.report,x.correctness);
+  assert.deepEqual(a[1].peer.reports.map((r:any)=>r.report),[x.impact]);
+  assert.deepEqual(b[1].peer.reports.map((r:any)=>r.report),[x.correctness]);
   const notes=join(original.record.directory,'minimality','stdout.ndjson'),removed=notes+'-missing';
   await rename(notes,removed);
   try{
