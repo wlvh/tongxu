@@ -7,13 +7,34 @@ import { mkdtemp, readFile, writeFile, lstat, rm, symlink, realpath } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { importResult, parseCodexResult, prepareHandoff, validateBinding, RESULT_BYTES, type ResultBinding } from '../../src/codex-results.js';
+import { commandTerminals, formalEchoInputs, localCommandRequest, importResult, parseCodexResult, prepareHandoff, validateBinding, RESULT_BYTES, type ResultBinding } from '../../src/codex-results.js';
 import { hash } from '../../src/snapshot.js';
 
 // Reuse the complete offline scenarios for each retained exact schema. These are
 // synthetic frames, not native model evidence or rewritten native captures.
 for (const version of ['0.159.2', '0.163.0-alpha.10.2'] as const) describe(version, () => {
 const binding = (): ResultBinding => ({ schemaVersion: 1, protocol: `codex-app-server/${version}`, sourceKind: 'fixture', role: 'reviewer', run: 'fixture-run', sessionId: 'session-root', threadId: 'thread-root', turnIds: ['turn-one', 'turn-two'], workspace: '/fixture', scopeSource: 'fixture:scope', arrangementSource: 'fixture:arrangement', inputManifestSha256: '1'.repeat(64), promptSha256: '2'.repeat(64), candidate: { repository: 'fixture/repo', pr: 16, H: 'a'.repeat(40), B: 'b'.repeat(40), target: 'fixture-base' } });
+test('a declined command needs its own local approval request and reply, without an exit code',()=>{
+ const b={...binding(),nativeCommandApproval:true as const},cmd={id:'one',type:'commandExecution',command:'touch sample.txt',cwd:'/fixture'};
+ const scope={threadId:b.threadId,turnId:b.turnIds[0]!},finished={...cmd,status:'declined',exitCode:null};
+ const req={id:0,method:'item/commandExecution/requestApproval',params:{...scope,itemId:cmd.id,kind:'command',
+   command:cmd.command,environmentId:'local',cwd:cmd.cwd}};
+ const reply={id:0,result:{decision:'decline'}};
+ const start={method:'item/started',params:{...scope,item:{...cmd,status:'inProgress'}}};
+ const end={method:'item/completed',params:{...scope,item:finished}};
+ const wire=[start,req,end],read=commandTerminals(b,[reply],wire);
+ assert.ok(read(finished,scope.turnId));assert.ok(!read({...finished,status:'completed',exitCode:0},scope.turnId));
+ assert.ok(!read({...finished,command:'changed'},scope.turnId));assert.ok(!read({...finished,exitCode:0},scope.turnId));
+ assert.ok(!read(finished,b.turnIds[1]!));
+ assert.ok(!localCommandRequest({...req.params,environmentId:'remote'}));
+ assert.ok(!localCommandRequest({...req.params,networkApprovalContext:{}}));
+ for(const sent of [[],[reply,reply],[{...reply,id:1}],[{...reply,result:{decision:'accept'}}]])
+   assert.equal(commandTerminals(b,sent,wire)(finished,scope.turnId),false);
+ for(const rx of [[start,req],[req,end],[start,end],[start,req,req,end],[req,start,end],[start,req,end,end],
+    ...[{environmentId:'remote'},{turnId:b.turnIds[1]},{threadId:'other'},{itemId:'other'},{command:'changed'},{cwd:'/other'}]
+      .map(change=>[start,{...req,params:{...req.params,...change}},end])])
+   assert.equal(commandTerminals(b,[reply],rx)(finished,scope.turnId),false);
+});
 const notify = (method: string, params: any) => ({ method, params });
 const rootFrame = () => notify('thread/started', { thread: { id: 'thread-root', sessionId: 'session-root', cwd: '/fixture', source: 'appServer', cliVersion: version, createdAt: 1, updatedAt: 2, ephemeral: true, modelProvider: 'fixture', preview: '', projectId: null, status: { type: 'idle' }, turns: [] } });
 const finalText = '独立结果全文\n结论不由解析器解释。🙂\n';
@@ -36,6 +57,75 @@ test('two explicitly registered ordered turns preserve exact top-level final tex
   assert.equal(result.sourceAuthenticity, 'not_authenticated_by_parser'); assert.deepEqual(result.gaps, []);
   assert.deepEqual(result.turns.map(t => t.rootTurnId), version === '0.159.2' ? [undefined, undefined] : ['turn-one', 'turn-two']);
   for (const source of ['cli', 'vscode', 'exec', 'appServer']) { const f = frames(); f[0].params.thread.source = source; assert.equal(parseCodexResult(encode(f), binding()).status, 'final_observed'); }
+});
+
+test('a resume reply establishes the root only for the one bound correction stream',()=>{
+ const b:ResultBinding={...single(),protocol:'codex-app-server/thread-turn-v1',runtimeVersion:version,
+  role:'implementer',candidate:{kind:'local-git',repository:'local/project-repair',pr:null,H:'a'.repeat(40),B:'b'.repeat(40),target:'project-base'},
+  nativeResumeReplyId:9};
+ const thread={...rootFrame().params.thread,ephemeral:false},ack={id:9,result:{thread}};
+ const completed=turnFrames('turn-one');
+ assert.equal(parseCodexResult(encode([ack,...completed]),b).status,'final_observed');
+ for(const prior of [[],[...completed,ack],[{...ack,id:11},...completed],
+   [{...ack,result:{thread:{...thread,cwd:'/other-checkout'}}},...completed],[ack,ack,...completed]])
+  assert.equal(parseCodexResult(encode(prior),b).handoffReady,false);
+});
+
+test('only bound local history replies may exceed a MiB without becoming the resumed answer',()=>{
+ const thread={...rootFrame().params.thread,ephemeral:false};
+ const ack={id:9,result:{thread}},history={...thread,turns:[{items:[{text:'x'.repeat(1024*1024)}]}]};
+ for(const [role,repository] of [['implementer','local/project-repair'],['reviewer','local/project-issue-review']] as const){
+  const b:ResultBinding={...single(),protocol:'codex-app-server/thread-turn-v1',runtimeVersion:version,role,nativeResumeReplyId:9,
+   candidate:{kind:'local-git',repository,pr:null,H:'a'.repeat(40),B:'b'.repeat(40),target:'project-base'}};
+  const first={id:8,result:{thread:history}},second={id:10,result:{thread:history}};
+  const fresh=turnFrames('turn-one');
+  const result=parseCodexResult(encode([first,ack,second,...fresh]),b);
+  assert.equal(result.status,'final_observed');assert.equal(result.turns[0]!.final!.text,finalText+'turn-one');
+  assert.equal(parseCodexResult(encode([first,ack,second]),b).handoffReady,false);
+  for(const bad of [{...first,method:'item/completed'},{id:8,result:{thread:{...history,sessionId:'other'}}},
+    {id:8,result:{thread:{...history,id:'other'}}},{id:8,result:{text:'x'.repeat(1024*1024)}}])
+   assert.ok(parseCodexResult(encode([bad,ack,...fresh]),b).gaps.includes('result_frame_limit'));
+  const {nativeResumeReplyId:_,...noResume}=b;
+  assert.ok(parseCodexResult(encode([first,...singleFrames()]),noResume).gaps.includes('result_frame_limit'));
+ }
+});
+
+if(version==='0.163.0-alpha.10.2')test('large formal prompt echoes match the registered text on the exact active turn only',()=>{
+ const b:ResultBinding={...binding(),protocol:'codex-app-server/thread-turn-v1',runtimeVersion:version,
+   candidate:{...binding().candidate,kind:'github-pr'},formalMaterialPaging:true,nativeResumeReplyId:9};
+ const ack={id:9,result:{thread:{...rootFrame().params.thread,ephemeral:false}}};
+ const prompt='核'.repeat(408000);
+ const request=(value:string)=>({method:'turn/start',params:{threadId:b.threadId,input:[{type:'text',text:value}]}});
+ const sent=[request('first'),request(prompt)],formalInputs=formalEchoInputs(sent);
+ const item={id:'echo',type:'userMessage',clientId:null,startedAtMs:10,completedAtMs:null,
+   content:[{type:'text',text:prompt,text_elements:[]}]};
+ const turn={threadId:b.threadId,turnId:b.turnIds[1]};
+ const start={method:'item/started',params:{...turn,startedAtMs:10,item},emittedAtMs:10};
+ const end={method:'item/completed',params:{...turn,completedAtMs:11,contentTokenCount:null,item:{...item,completedAtMs:11}},emittedAtMs:11};
+ const second=turnFrames('turn-two');
+ const wire=(...echoes:unknown[])=>[ack,...turnFrames('turn-one'),second[0],...echoes,...second.slice(1)];
+ const raw=encode(wire(start,end));
+ assert.equal(parseCodexResult(raw,b,[],{formalInputs}).status,'final_observed');
+ const initial={...b};delete initial.nativeResumeReplyId;
+ assert.equal(parseCodexResult(encode([rootFrame(),...wire(start,end).slice(1)]),initial,[],{
+   formalInputs:[{input:'first'},{input:prompt}]}).status,'final_observed');
+ for(const expected of [undefined,formalInputs.slice(1),formalInputs.slice().reverse(),[...formalInputs,{input:'another'}],
+   [{input:'first'},{input:prompt+'!'}],[{input:'first'},{input:prompt,threadId:'foreign'}],
+   formalEchoInputs([sent[0]!,{method:'turn/start',params:{threadId:b.threadId,input:[...request(prompt).params.input,...request('extra').params.input]}}])])
+   assert.ok(parseCodexResult(raw,b,[],{formalInputs:expected}).gaps.includes('result_frame_limit'));
+ const altered=(change:object)=>({...end,params:{...end.params,item:{...end.params.item,...change}}});
+ const shortened=wire(start,end).map(row=>JSON.parse(JSON.stringify(row).replace(prompt,'short')));
+ for(const rows of [wire(),shortened,wire(start),wire(end),wire(end,start),wire(start,start,end),wire(start,end,end),
+   wire(start,altered({id:'other'})),wire(start,altered({type:'agentMessage'})),wire(start,altered({other:prompt})),
+   wire(start,altered({content:[{type:'text',text:prompt+'!',text_elements:[]}]})),wire(start,{...end,id:33}),
+   wire(start,{...end,params:{...end.params,threadId:'child'}}),wire(start,{...end,params:{...end.params,turnId:'turn-one'}}),
+   wire(start,{...end,method:'other'}),[...wire(),start,end]])
+   assert.ok(parseCodexResult(encode(rows),b,[],{formalInputs}).gaps.includes('result_frame_limit'));
+ const padded=Buffer.from(encode(shortened).toString().replace('{"method":"item/started"', ' '.repeat(1024*1024)+'{"method":"item/started"'));
+ assert.ok(parseCodexResult(padded,b,[],{formalInputs:formalEchoInputs([request('first'),request('short')])}).gaps.includes('result_frame_limit'));
+ assert.ok(parseCodexResult(Buffer.concat([raw,Buffer.from(' '.repeat(1024*1024+1)+'\n')]),b,[],{formalInputs}).gaps.includes('result_frame_limit'));
+ const ordinary={...initial};delete ordinary.formalMaterialPaging;
+ assert.ok(parseCodexResult(encode([rootFrame(),...wire(start,end).slice(1)]),ordinary,[],{formalInputs}).gaps.includes('result_frame_limit'));
 });
 
 test('child-thread PASS, commentary, null/absent phase and RPC replies cannot become final', () => {

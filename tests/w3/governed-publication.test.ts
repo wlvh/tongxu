@@ -31,6 +31,56 @@ test('a stop at the actual publication effect proves no send, then resumes the o
   f.q.control('scope','investment','open','Explicit fixture resumes only this local stop');const resumed=await publication(f.pubPath,'publish');assert.equal(resumed.status,'published_verified');assert.equal(resumed.resourcesSettled,true);assert.equal((await f.remote()).posts.length,2);assert.equal(f.ledger.state().claims.length,1);assert.equal(f.ledger.state().settlements.length,1);assert.equal(f.q.publicationState(f.p.operation).events.filter((e:any)=>e.kind==='dispatch_unstarted').length,1);
 });
 
+test('a historical formal reception cannot prepare or send a new publication',async t=>{
+  const f=await governedPublicationFixture(t),id=f.p.operation;
+  // Supply the saved reference and its resolver through the fixture seam.
+  // SQLite, reservation and the actual local POST consumer stay in the path.
+  type ReceiverSource={receiverOperation:(id:string)=>{receiver?:Record<string,unknown>}};
+  const prototype=QueueStore.prototype as unknown as ReceiverSource,resolve=prototype.receiverOperation;
+  const reference={packet:f.q.receiverState(id).result.packet,materialSha256:'b'.repeat(64)};
+  t.mock.method(prototype,'receiverOperation',function(this:QueueStore,key:string){
+    const original=resolve.call(this as unknown as ReceiverSource,key);
+    if(this.directory===f.q.directory&&key===id&&original.receiver)original.receiver.formalReview=reference;
+    return original;
+  });
+  const readReceiver=QueueStore.prototype.receiverState;
+  t.mock.method(QueueStore.prototype,'receiverState',function(this:QueueStore,key:string){
+    const state=readReceiver.call(this,key);
+    // The native fixture's original wire stays intact during reconciliation.
+    if(this.directory===f.q.directory&&key===id&&state.receiver){
+      const {formalReview:_reference,...receiver}=state.receiver;
+      return {...state,receiver};
+    }
+    return state;
+  });
+  let applicable=false;
+  t.mock.method(QueueStore.prototype,'formalReceptionReview',()=>applicable?{reference}:null);
+  assert.equal(f.q.receiverState(id).result.receiver.currentMaterialMatches,false);
+  await assert.rejects(publication(f.pubPath,'prepare'),/formal_delivery_review_required/);
+  assert.equal((await f.remote()).posts.length,0);
+  applicable=true;
+  assert.equal(f.q.receiverState(id).result.receiver.currentMaterialMatches,true);
+  assert.equal((await publication(f.pubPath,'prepare')).status,'prepared_not_sent');
+  const effect=QueueStore.prototype.publicationEffect;
+  const late=t.mock.method(QueueStore.prototype,'publicationEffect',function<T>(this:QueueStore,...args:Parameters<typeof effect>){
+    applicable=false;
+    return effect.apply(this,args) as T;
+  });
+  try{await assert.rejects(publication(f.pubPath,'publish'),/formal_delivery_review_required/);}
+  finally{late.mock.restore();}
+  const state=f.q.publicationState(id),closed=state.events.find((e:any)=>e.kind==='dispatch_unstarted');
+  assert.equal(closed.proof,'trusted_live_effect_not_invoked');
+  assert.equal(JSON.parse(await readFile(join(closed.directory,'dispatch-error.json'),'utf8')).spawnAttempted,false);
+  assert.equal((await f.remote()).posts.length,0);
+  const report=await QueueStore.observeReceptionReport(f.q.directory,f.q.receiverState(id).result.item,id);
+  assert.equal(report.stage,'historical_result');assert.ok(report.report);
+  await assert.rejects(publication(f.pubPath,'publish'),/formal_delivery_review_required/);
+  assert.equal((await f.remote()).posts.length,0);
+  applicable=true;
+  assert.equal((await publication(f.pubPath,'publish')).status,'published_verified');
+  assert.equal((await f.remote()).posts.length,2);
+});
+
 test('unknown publication keeps its original resource and cannot be retried or replaced',async t=>{
   const f=await governedPublicationFixture(t,'empty-no-create');await assert.rejects(publication(f.pubPath,'publish'),/response_unknown/);assert.equal((await f.remote()).posts.length,1);assert.equal(f.q.resources().status(f.resourceId).state,'held');
   await f.change({mode:'normal'});assert.equal((await publication(f.pubPath,'reconcile')).status,'publication_pending_or_unknown');assert.equal((await publication(f.pubPath,'publish')).status,'publication_pending_or_unknown');await assert.rejects(publication(f.pubPath,'retry-rejected','Cannot turn unknown into rejected'),/explicit_rejected_retry_required/);assert.equal((await f.remote()).posts.length,1);assert.equal(f.ledger.state().settlements.length,0);
@@ -56,7 +106,7 @@ test('a revoked or differently scoped publication permission cannot claim resour
 });
 
 test('the actual prior publisher remains refused, while the exact new consumer can continue the unsent preview',{skip:!process.env.TONGXU_LEGACY_PUBLICATION_SOURCE},async t=>{
-  const old=await import(pathToFileURL(join(process.env.TONGXU_LEGACY_PUBLICATION_SOURCE!,'dist/src/publisher.js')).href),f=await governedPublicationFixture(t),legacy=join(f.root,'old-publication-plan.json'),{governance,...p}=f.p;await writeFile(legacy,JSON.stringify(p));
+  const old=await import(pathToFileURL(join(process.env.TONGXU_LEGACY_PUBLICATION_SOURCE!,'dist/src/publisher.js')).href),f=await governedPublicationFixture(t,'normal','normal',false,true),legacy=join(f.root,'old-publication-plan.json'),{governance,...p}=f.p;await writeFile(legacy,JSON.stringify(p));
   await assert.rejects(old.publication(legacy,'publish'),/authority_consumer_binding_required/);assert.equal((await f.remote()).posts.length,0);assert.equal(f.ledger.state().claims.length,0);
   await publication(f.pubPath,'prepare');const result=await publication(f.pubPath,'publish');assert.equal(result.status,'published_verified');assert.equal(result.resourcesSettled,true);assert.equal((await f.remote()).posts.length,2);
 });

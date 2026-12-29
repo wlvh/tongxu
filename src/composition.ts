@@ -5,7 +5,7 @@ import type { Candidate } from './contract.js';
 
 export type Composition = {
   key: string; sha256: string;
-  subject: { kind: 'ordered-verification-composition'; repository:string; B:string; targetRef:string;
+  subject: { kind: 'ordered-verification-composition'|'actual-merged-verification'; repository:string; B:string; targetRef:string;
     members:Array<{index:number;candidate:Candidate;manifestHash:string;sourceGaps:string[]}>;
     testedHead:string|null;testedTree:string|null;individualAcceptanceInferred:false };
 };

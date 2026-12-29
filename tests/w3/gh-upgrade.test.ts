@@ -41,6 +41,20 @@ test('candidate observation reports the gh actually used, not the obsolete setup
  const b={repository:'fixture/upgrade',pr:1,H:'a'.repeat(40),B:'b'.repeat(40),T:'c'.repeat(40),targetRef:'main'} as ObservedCandidateBinding;
  const observed=await observeRemoteCandidate(p,b,f.root);assert.equal(observed.observations.length,5);assert.equal(observed.executable.sha256,hash(await readFile(f.target)));assert.equal(observed.executable.configuredSha256,f.configured);assert.notEqual(observed.executable.sha256,f.configured);assert.equal(observed.remoteWritePerformed,false);
 });
+test('the guarded collection transport only admits Compare for its exact base and head',async t=>{
+ const f=await fixture(t),H='a'.repeat(40),B='b'.repeat(40);
+ const read=(scope?:{issues:number[];collection:true;base:string})=>new PublicationHttp(f.root,f.executable,f.configured,'fixture/upgrade',1,H,'main',true,false,scope);
+ const endpoint=`repos/fixture/upgrade/compare/${B}...${H}?per_page=100&page=2`;
+ const scoped=read({issues:[1],collection:true,base:B});
+ await assert.rejects(read().request('GET',endpoint),/publication_endpoint_denied/);
+ for(const foreign of [endpoint.replace(B,'c'.repeat(40)),endpoint.replace(H,'c'.repeat(40)),endpoint.replace('fixture/upgrade','fixture/elsewhere'),endpoint.replace('page=2','page=101')])
+  await assert.rejects(scoped.request('GET',foreign),/publication_endpoint_denied/);
+ await assert.rejects(scoped.request('POST',endpoint,{}),/readonly_source_mutation_denied/);
+ assert.equal((await scoped.request('GET',endpoint)).status,200);
+ const calls=(await readFile(f.trace,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+ assert.equal(calls.length,1);assert.equal(calls[0].args.at(-1),endpoint);
+ assert.equal(calls[0].args[calls[0].args.indexOf('--method')+1],'GET');
+});
 test('publication keeps exact POST input and no-resend capture across a gh upgrade; changing it at dispatch starts nothing',async t=>{
  const f=await fixture(t),payload={body:'Explicit local fixture, no remote publication'},input=Buffer.from(JSON.stringify(payload));
  const reply=await f.http().request('POST',endpoint,payload,{intent(){},started(){}});

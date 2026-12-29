@@ -10,12 +10,14 @@ export async function readGit(candidate: Candidate, cache: string): Promise<GitR
   if (!repoPattern.test(candidate.repository) || !shaPattern.test(candidate.H) || !shaPattern.test(candidate.B)) throw new Error('invalid_git_candidate');
   // Bare, fresh, caller-owned cache: no target checkout, hooks, index or target command execution.
   await exec('git', ['init', '--bare', '--template=', cache], { env: gitEnvironment(), timeout: 10_000 });
-  await git(cache, 'fetch', '--no-tags', '--depth=128', `https://github.com/${candidate.repository}.git`, candidate.B, candidate.H);
+  await git(cache, 'fetch', '--no-tags', `https://github.com/${candidate.repository}.git`, candidate.B, candidate.H);
   return readFixedObjects(candidate, cache);
 }
 export async function readFixedObjects(candidate: Candidate, cache: string): Promise<GitResult> {
   if (!shaPattern.test(candidate.H) || !shaPattern.test(candidate.B)) throw new Error('invalid_git_candidate');
   const run = (...args: string[]) => git(cache, ...args);
+  // A shared shallow boundary can make B..H omit candidate commits or include shared ancestors.
+  if ((await run('rev-parse', '--is-shallow-repository')).toString().trim() !== 'false') throw new Error('git_history_incomplete');
   for (const sha of [candidate.B, candidate.H]) {
     if ((await run('rev-parse', '--verify', `${sha}^{commit}`)).toString().trim() !== sha) throw new Error('git_object_mismatch');
   }

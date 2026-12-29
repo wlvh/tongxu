@@ -29,7 +29,18 @@ test('lost settlement is reconciled from the original provider after revocation 
   const trace=await readFile(f.trace);await f.authority.adopt({kind:'revoke',decision:f.authority.confirmed.sha});let checks=0;const again=await runMessages(f.store,f.path,false,undefined,undefined,undefined,async()=>{checks++;throw Error('owner_feedback_adopted_requirement_changed');});assert.equal(checks,0);assert.equal(again.completed,true);assert.equal(again.resourcesSettled,true);assert.equal(again.newModelRequests,0);assert.equal(again.resources[0]!.state,'consumed');assert.deepEqual(await readFile(f.trace),trace);assert.equal(f.ledger.state().claims.length,1);assert.equal(f.ledger.state().settlements.length,1);
 });
 test('a newer provider unknown after the first reply stops later messages and repeated entry never resends the original',async t=>{
-  const f=await setup(t,'normal','delay'),running=runMessages(f.store,f.path),deadline=Date.now()+6000;while(!(await f.calls()).some(c=>c.kind==='input')&&Date.now()<deadline)await new Promise(r=>setTimeout(r,5));assert.ok((await f.calls()).some(c=>c.kind==='input'));
+  const f=await setup(t,'normal','delay');
+  let observing=true;
+  const running=runMessages(f.store,f.path);
+  const firstInput=async()=>{
+    while(observing){
+      if((await f.calls()).some(c=>c.kind==='input'))return true;
+      await new Promise(resolve=>setTimeout(resolve,5));
+    }
+    return false;
+  };
+  try{assert.equal(await Promise.race([firstInput(),running.then(()=>false)]),true,'governed run ended before the first model input');}
+  finally{observing=false;}
   const db=new DatabaseSync(join(f.ledger.root,'original-fixture.sqlite')),row=db.prepare('SELECT result FROM requests').get() as any,value=JSON.parse(row.result);value.claim.state='unknown';db.prepare('UPDATE requests SET result=?').run(JSON.stringify(value));db.close();
   const result=await running;assert.equal(result.completed,false);assert.equal(result.newModelRequests,1);assert.match(JSON.stringify(result.problems),/fresh_original_held_resource_claim_required/);const binding=f.q.messageResources().state(result.run);assert.equal(f.q.resources().status(binding.resourceRequests[0]).state,'claim_unknown');
   const trace=await readFile(f.trace);let checks=0;const again=await runMessages(f.store,f.path,false,undefined,undefined,undefined,async()=>{checks++;throw Error('owner_feedback_adopted_requirement_changed');});assert.equal(checks,0);assert.equal(again.completed,false);assert.equal(again.newModelRequests,0);assert.deepEqual(await readFile(f.trace),trace);assert.equal(f.ledger.state().claims.length,1);assert.equal(f.ledger.state().settlements.length,0);

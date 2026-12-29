@@ -1,3 +1,4 @@
+import {githubReadRetry} from './github-read-retry.js';
 import {execFile} from 'node:child_process';
 import {isAbsolute,join} from 'node:path';
 import {access} from 'node:fs/promises';
@@ -8,6 +9,7 @@ import type {Response} from './contract.js';
 
 type Row=Record<string,any>;
 type Account={id:number;login:string};
+type RegisteredRepository={account:{id:number};repository:{id:number;nodeId:string;fullName:string}};
 type ProjectQuery='projects'|'project'|'issues'|'pulls'|'issue'|'pull'|'issue_comments'|'pull_comments';
 export type GitHubProjectReader={query:(operation:ProjectQuery,variables:Row,signal:AbortSignal)=>Promise<Response>};
 export type GitHubReaderFactory=(signal:AbortSignal)=>Promise<GitHubProjectReader>;
@@ -31,7 +33,7 @@ const queries={
  projects:`query TongxuProjects($after:String){account:viewer{id:databaseId login projects:repositories(first:50,after:$after,affiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER],orderBy:{field:UPDATED_AT,direction:DESC}){nodes{${repoFields}} ${pageFields}}}}`,
  issues:`query TongxuIssues($id:ID!,$after:String,$states:[IssueState!]){${viewer} repository:node(id:$id){...on Repository{${repoFields} items:issues(first:30,after:$after,states:$states,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{${itemFields}} ${pageFields}}}}}`,
  pulls:`query TongxuPulls($id:ID!,$after:String,$states:[PullRequestState!]){${viewer} repository:node(id:$id){...on Repository{${repoFields} items:pullRequests(first:30,after:$after,states:$states,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{${itemFields} ${pullFields}} ${pageFields}}}}}`,
- issue:`query TongxuIssue($id:ID!,$number:Int!){${viewer} repository:node(id:$id){...on Repository{${repoFields} item:issue(number:$number){${itemFields} body comments{totalCount}}}}}`,
+ issue:`query TongxuIssue($id:ID!,$number:Int!){${viewer} repository:node(id:$id){...on Repository{${repoFields} item:issue(number:$number){${itemFields} createdAt author{...on User{databaseId}} body comments{totalCount}}}}}`,
  pull:`query TongxuPull($id:ID!,$number:Int!){${viewer} repository:node(id:$id){...on Repository{${repoFields} item:pullRequest(number:$number){${itemFields} ${pullFields} body comments{totalCount}}}}}`,
  issue_comments:`query TongxuIssueComments($id:ID!,$number:Int!,$before:String){${viewer} repository:node(id:$id){...on Repository{${repoFields} item:issue(number:$number){number ${commentFields}}}}}`,
  pull_comments:`query TongxuPullComments($id:ID!,$number:Int!,$before:String){${viewer} repository:node(id:$id){...on Repository{${repoFields} item:pullRequest(number:$number){number ${commentFields}}}}}`
@@ -55,14 +57,23 @@ export const currentGitHubReader:GitHubReaderFactory=async signal=>{
     const args=['api','--hostname','github.com','--method','POST','--include','-H','Accept: application/vnd.github+json','graphql','--input','-'];
     // GraphQL uses POST for a fixed query document; no mutation text or
     // arbitrary endpoint/operation is accepted from the browser or a report.
-    const raw=await new Promise<string>((resolve,reject)=>{
+    const get=(route:NodeJS.ProcessEnv)=>new Promise<string>((resolve,reject)=>{
       let ended=false,result:{error:Error|null;stdout:string}|undefined;
       const finish=()=>{if(!ended||!result)return;result.error?reject(result.error):resolve(result.stdout);};
-      const child=execFile(selected.realpath,args,{env,signal,killSignal:'SIGKILL',timeout:20000,maxBuffer:8*1024*1024},(error,stdout,stderr)=>{
+      const child=execFile(selected.realpath,args,{env:route,signal,killSignal:'SIGKILL',timeout:20000,maxBuffer:8*1024*1024},(error,stdout,stderr)=>{
         const problem=signal.aborted?new GitHubProjectError('github_read_cancelled'):error&&!/^HTTP\/\S+\s+\d+/.test(stdout)?new GitHubProjectError((error as any).code==='ENOENT'?'github_cli_missing':/gh auth login|not logged|authentication required/i.test(stderr)?'github_not_signed_in':'github_connection_unavailable'):null;
-        result={error:problem,stdout};finish();
+        result={error:problem,stdout};
+        if(problem&&stdout.length===0)empty=true;
+        finish();
       });
       child.once('close',()=>{ended=true;finish();});child.stdin?.on('error',()=>{});child.stdin?.end(JSON.stringify({query:queries[operation],variables}));
+    });
+    let empty=false;
+    const raw=await get(env).catch(error=>{
+      const retry=githubReadRetry(env);
+      if(!retry||signal.aborted||!empty||!(error instanceof GitHubProjectError)||error.message!=='github_connection_unavailable')throw error;
+      assertGhExecutableUnchanged(selected);
+      return get(retry);
     });
     try{assertGhExecutableUnchanged(selected);}catch{fail('github_cli_changed_during_read');}
     try{return parseGh(raw);}catch{return fail();}
@@ -99,7 +110,8 @@ function entry(v:Row,repo:string,kind:'issues'|'pulls',full=false){
   if(!positive(v?.number)||!bounded(v.title,4096)||!['open','closed'].includes(v.state)||!timestamp(v.updated_at)||!(v.body==null||bounded(v.body,1024*1024))||!positive(v.id))fail();
   if(kind==='issues'&&v.pull_request)fail('github_item_kind_changed');
   if(kind==='pulls'&&(typeof v.draft!=='boolean'||!(v.merged_at===null||timestamp(v.merged_at))||!bounded(v.head?.ref,512)||!bounded(v.base?.ref,512)))fail();
-  return {number:v.number as number,title:v.title as string,state:v.state as 'open'|'closed',updatedAt:v.updated_at as string,author:bounded(v.user?.login,128)?v.user.login:null,labels:Array.isArray(v.labels)?v.labels.slice(0,50).map((x:any)=>typeof x==='string'?x:x?.name).filter((x:any)=>bounded(x,128)):[],url:`https://github.com/${repo}/${kind==='pulls'?'pull':'issues'}/${v.number}`,...(kind==='pulls'?{draft:v.draft,merged:!!v.merged_at,head:v.head.ref,base:v.base.ref}:{}),...(full?{body:v.body??'',comments:Number.isSafeInteger(v.comments)?v.comments:null}: {})};
+  return {number:v.number as number,title:v.title as string,state:v.state as 'open'|'closed',updatedAt:v.updated_at as string,author:bounded(v.user?.login,128)?v.user.login:null,labels:Array.isArray(v.labels)?v.labels.slice(0,50).map((x:any)=>typeof x==='string'?x:x?.name).filter((x:any)=>bounded(x,128)):[],url:`https://github.com/${repo}/${kind==='pulls'?'pull':'issues'}/${v.number}`,...(kind==='pulls'?{draft:v.draft,merged:!!v.merged_at,head:v.head.ref,base:v.base.ref}:{}),...(full?{body:v.body??'',comments:Number.isSafeInteger(v.comments)?v.comments:null}:{}),
+    ...(full&&kind==='issues'&&timestamp(v.createdAt)?{githubIssue:{id:v.id as number,createdAt:v.createdAt as string,authorId:positive(v.user?.databaseId)?v.user.databaseId as number:null}}:{})};
 }
 function queryNumber(url:URL,key:string,fallback?:number){
   const raw=url.searchParams.get(key);if(raw===null&&fallback!==undefined)return fallback;
@@ -160,6 +172,8 @@ export class GitHubProjects{
   private projectCursors=new Map<number,Set<string>>();
   private itemCursors=new Map<string,Map<number,Set<string>>>();
   private epoch=0;
+  private repositoryReadSequence=0;
+  private repositorySequences=new Map<number,number>();
   private closed=false;
   private controllers=new Set<AbortController>();
   private reads=new Set<Promise<unknown>>();
@@ -169,20 +183,57 @@ export class GitHubProjects{
     if(this.closed||!positive(accountId)||!positive(repositoryId)||this.identity?.id!==accountId||!repo)fail('github_project_not_selected');
     return {account:{...this.identity!},repository:{...repo!},generation:this.epoch};
   }
+  repositoryObservation(accountId:number,repositoryId:number){
+    const {repository}=this.selection(accountId,repositoryId);
+    return {repository,sequence:this.repositorySequences.get(repositoryId)!};
+  }
   async confirmSelection(accountId:number,repositoryId:number){
     this.selection(accountId,repositoryId);
     await this.read(new URL('http://127.0.0.1/api/github/repositories/'+repositoryId+'?account='+accountId));
     return this.selection(accountId,repositoryId);
   }
+  /** Read a repository already bound by a local record. It does not become a
+   * browser selection as a side effect of reading its evidence. */
+  confirmRegisteredRepository(saved:RegisteredRepository){
+    return this.observe(async(signal,epoch)=>(await this.readRegistered(saved,signal,epoch)).scope);
+  }
+  /** The caller supplies a member from the original work record. */
+  readRegisteredIssue(saved:RegisteredRepository,number:number){
+    if(!positive(number)||number>2147483647)fail('github_query_invalid');
+    return this.observe(async(signal,epoch)=>{
+      const {scope,original}=await this.readRegistered(saved,signal,epoch,number);
+      if(!original)fail('github_repository_unavailable');
+      const body:unknown=original.body;
+      if(typeof body!=='string')return fail('github_response_invalid');
+      const item=entry(original,scope.repository.fullName,'issues',true);
+      if(item.number!==number)fail('github_response_invalid');
+      return {repository:scope.repository,item:{...item,body}};
+    });
+  }
+  private async readRegistered(saved:RegisteredRepository,signal:AbortSignal,epoch:number,number?:number){
+    const expected=saved.repository;
+    if(this.identity?.id!==saved.account.id||!positive(saved.account.id)||!positive(expected.id)||
+       !bounded(expected.nodeId,512)||!expected.nodeId||!name.test(expected.fullName))fail('github_project_not_selected');
+    const reader=await this.reader(signal);if(signal.aborted)fail('github_read_cancelled');
+    const data=decode(await reader.query(number===undefined?'project':'issue',
+      {id:expected.nodeId,...(number===undefined?{}:{number})},signal)),observed=account(data.account);
+    if(signal.aborted)fail('github_read_cancelled');
+    if(epoch!==this.epoch)fail('github_read_superseded');
+    if(observed.id!==saved.account.id)fail('github_account_changed');
+    const repo=repository(data.repository);
+    if(repo.id!==expected.id||repo.nodeId!==expected.nodeId||repo.fullName!==expected.fullName)fail('github_repository_identity_changed');
+    return {scope:{account:observed,repository:repo,generation:epoch},original:data.repository.item};
+  }
   assertSelection(selection:ReturnType<GitHubProjects['selection']>){
     const current=this.selection(selection.account.id,selection.repository.id);
     if(current.generation!==selection.generation||current.repository.nodeId!==selection.repository.nodeId||current.repository.fullName!==selection.repository.fullName)fail('github_project_selection_changed');
   }
-  private changed(){this.identity=null;this.repositories.clear();this.projectCursors=new Map();this.itemCursors.clear();this.epoch++;}
-  async read(url:URL):Promise<unknown>{
+  private changed(){this.identity=null;this.repositories.clear();this.repositorySequences.clear();this.projectCursors=new Map();this.itemCursors.clear();this.epoch++;}
+  read(url:URL):Promise<unknown>{return this.observe((signal,epoch)=>this.readCurrent(url,signal,epoch));}
+  private async observe<T>(read:(signal:AbortSignal,epoch:number)=>Promise<T>):Promise<T>{
     if(this.closed)fail('github_reader_closed');
     const controller=new AbortController(),epoch=this.epoch;this.controllers.add(controller);
-    const promise=this.readCurrent(url,controller.signal,epoch);this.reads.add(promise);
+    const promise=read(controller.signal,epoch);this.reads.add(promise);
     try{return await promise;}catch(e){
       // An ended old-account request cannot invalidate a newly discovered one.
       if(epoch===this.epoch&&e instanceof GitHubProjectError&&['github_not_signed_in','github_account_changed'].includes(e.message))this.changed();throw e;
@@ -227,7 +278,8 @@ export class GitHubProjects{
     if(connection){const info=connection.pageInfo;if(typeof info?.hasNextPage!=='boolean'||!(info.endCursor===null||bounded(info.endCursor,2048))||info.hasNextPage&&!info.endCursor)fail();result.hasNext=info.hasNextPage;result.nextCursor=info.hasNextPage?info.endCursor:null;}
     if(signal.aborted)fail('github_read_cancelled');
     if(this.identity?.id!==observed.id){this.changed();this.identity=observed;}
-    for(const repo of newRepositories)this.repositories.set(repo.id,repo);
+    const sequence=++this.repositoryReadSequence;
+    for(const repo of newRepositories){this.repositories.set(repo.id,repo);this.repositorySequences.set(repo.id,sequence);}
     if(connection){
       const destination=list?this.projectCursors:this.itemCursors.get(group)??new Map<number,Set<string>>();
       // Each view sends its own returned position. Another first-page read
@@ -239,7 +291,7 @@ export class GitHubProjects{
       }
       if(!list)this.itemCursors.set(group,destination);
     }
-    return {connection:{status:'connected',account:observed,checkedAt:now()},...result,source:'github_live_read',readOnly:true,modelInputs:0};
+    return {connection:{status:'connected',account:observed,checkedAt:now(),sequence},...result,source:'github_live_read',readOnly:true,modelInputs:0};
   }
   async close(){this.closed=true;for(const c of this.controllers)c.abort();await Promise.allSettled([...this.reads]);}
 }

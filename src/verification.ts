@@ -14,8 +14,9 @@ import type { DockerConfig,DockerStartGate } from './docker-sandbox.js';
 import type {W2ExecutionIntent} from './w2-execution-contract.js';
 
 const exec = promisify(execFile);
-type Tool = { id: string; argv: string[]; timeoutMs: number; expectedSampleIds?: string[] };
-type Plan = { schemaVersion: 1 | 2; tools: Tool[]; dependencyDirectory?: string; judgmentRefs?: string[]; executor?: DockerConfig };
+type Tool = { id: string; argv: string[]; timeoutMs: number; expectedSampleIds?: string[]; writableOutputs?: string[] };
+type Plan = { schemaVersion: 1 | 2; tools: Tool[]; dependencyDirectory?: string; judgmentRefs?: string[]; executor?: DockerConfig;
+  compositionCoverage?: {scopeBodySha256:string} };
 type Blob = { path: string; sha256: string; bytes: number };
 type Input = { candidate: Candidate; manifestHash: string; sourceGaps: string[]; manifest: Blob };
 type ToolResult = { id: string; argv: string[]; status: string; startedAt: string; finishedAt?: string; pid?: number; processGroup?: number; exitCode?: number | null; signal?: string | null; durationMs?: number; stdout?: Blob; stderr?: Blob; sandbox?: Blob; dockerExecutionDirectory?: string; inputUnchanged?: boolean; dependencyHash?: string | null; dependenciesUnchanged?: boolean; sampleSet?: SampleSet; result?: Blob; gaps: string[] };
@@ -49,15 +50,57 @@ class Store {
 }
 export function parsePlan(value: unknown): Plan {
   const p = value as Plan;
-  if (!p || ![1, 2].includes(p.schemaVersion) || !Array.isArray(p.tools) || !p.tools.length || p.tools.length > 16 || new Set(p.tools.map(t => t.id)).size !== p.tools.length) throw new Error('invalid_test_plan');
+  if (!p || Object.hasOwn(p,'supplementBatches') || ![1, 2].includes(p.schemaVersion) || !Array.isArray(p.tools) || !p.tools.length || p.tools.length > 16 || new Set(p.tools.map(t => t.id)).size !== p.tools.length) throw new Error('invalid_test_plan');
   for (const t of p.tools) {
     if (typeof t.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(t.id) || !Array.isArray(t.argv) || !t.argv.length || t.argv.length > 100 || t.argv.some(a => typeof a !== 'string' || a.includes('\0')) || !isAbsolute(t.argv[0]!) || /\/(?:sh|bash|zsh|dash|fish|cmd|powershell)$/.test(t.argv[0]!) || !Number.isInteger(t.timeoutMs) || t.timeoutMs < 100 || t.timeoutMs > 300_000) throw new Error('invalid_registered_tool');
     if (t.expectedSampleIds && (!Array.isArray(t.expectedSampleIds) || !t.expectedSampleIds.length || t.expectedSampleIds.some(x => typeof x !== 'string' || !x) || new Set(t.expectedSampleIds).size !== t.expectedSampleIds.length)) throw new Error('invalid_expected_samples');
   }
   if (p.judgmentRefs && (!Array.isArray(p.judgmentRefs) || p.judgmentRefs.some(r => typeof r !== 'string'))) throw new Error('invalid_judgment_refs');
+  if(p.compositionCoverage!==undefined&&(!p.compositionCoverage||Object.keys(p.compositionCoverage).join()!=='scopeBodySha256'||
+     typeof p.compositionCoverage.scopeBodySha256!=='string'||!/^[a-f0-9]{64}$/.test(p.compositionCoverage.scopeBodySha256)||
+     p.schemaVersion!==2||!p.tools.some(t=>t.expectedSampleIds)))
+    throw new Error('invalid_composition_coverage');
   if (p.schemaVersion === 2) p.executor = parseDockerConfig(p.executor);
   else if (p.executor !== undefined) throw new Error('docker_requires_plan_v2');
   return p;
+}
+// Supplement checks are separate registered batches on the same frozen
+// checkout. Only project execution consumes this envelope. Other consumers
+// must not accidentally accept a partial result by reading only the first 16.
+export function supplementBatches<T>(tools:T[]){
+  if(tools.length<=16)return {tools};
+  const batches:T[][]=[];
+  for(let i=16;i<tools.length;i+=16)batches.push(tools.slice(i,i+16));
+  return {tools:tools.slice(0,16),supplementBatches:batches};
+}
+export function projectPlanBatches(value:any){
+  if(!value||!Object.hasOwn(value,'supplementBatches'))return [parsePlan(value)];
+  const {supplementBatches:more,...first}=value;
+  const plan=parsePlan(first);
+  if(plan.schemaVersion!==2||!plan.executor||plan.tools.length!==16||!Array.isArray(more)||!more.length)
+    throw Error('invalid_test_plan');
+  const ids=new Set(plan.tools.map(t=>t.id));
+  const batches=[plan];
+  for(const tools of more){
+    const next=parsePlan({schemaVersion:2,executor:plan.executor,tools});
+    if(batches.at(-1)!.tools.length!==16)throw Error('invalid_test_plan');
+    for(const t of next.tools){
+      if(!/^supplement-[a-f0-9]{20}$/.test(t.id)||ids.has(t.id)||t.timeoutMs!==30000||
+         Object.keys(t).sort().join()!=='argv,id,timeoutMs'||t.argv.length!==4||t.argv[0]!==plan.executor.node||
+         t.argv[1]!=='--input-type=module'||t.argv[2]!=='--eval'||!t.argv[3]||Buffer.byteLength(t.argv[3])>8192)
+        throw Error('invalid_registered_supplement_batch');
+      ids.add(t.id);
+    }
+    batches.push({...plan,tools:next.tools});
+  }
+  return batches;
+}
+// Keep original, unnormalised definitions when deriving a new plan. The
+// digest and any replacement references cover the operator's original bytes.
+export function allProjectTools(value:any){
+  if(!value||!Object.hasOwn(value,'supplementBatches'))return value;
+  const {supplementBatches:_,...original}=value;
+  return {...original,tools:projectPlanBatches(value).flatMap(p=>p.tools)};
 }
 export type VerifyOptions = { snapshots: string[]; objects: string; plan: string; output: string };
 export function parseVerifyArgs(args: string[]): VerifyOptions {

@@ -5,15 +5,17 @@ import { promisify } from 'node:util';
 import { mkdtemp, mkdir, writeFile, readFile, rename, lstat, rm, readdir, realpath, symlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { parseArgs } from '../../src/cli.js';
-import { assertEndpoint, parseGh, GhTransport } from '../../src/transport.js';
+import { assertEndpoint, parseGh, GhTransport, RelayTransport } from '../../src/transport.js';
 import { readFixedObjects } from '../../src/git.js';
 import { hash } from '../../src/snapshot.js';
 const exec = promisify(execFile);
 const cli = resolve('dist/src/cli.js');
 const H = 'a'.repeat(40), B = 'b'.repeat(40), M = 'c'.repeat(40);
+const compareEndpoint = `repos/example/project/compare/${B}...${H}?per_page=100&page=1`;
 
 test('invalid scope/arguments/hosts never reach external tools', async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'tongxu-cli-')); t.after(() => rm(root, { recursive: true, force: true }));
@@ -26,6 +28,10 @@ test('invalid scope/arguments/hosts never reach external tools', async t => {
   assert.throws(() => assertEndpoint('https://evil.example/'));
   assert.throws(() => assertEndpoint('repos/a/b/issues/1/comments?per_page=100&page=1&token=x'));
   assert.throws(() => assertEndpoint('repos/a/b/contents/secrets'));
+  assert.doesNotThrow(() => assertEndpoint(compareEndpoint));
+  for (const denied of [compareEndpoint.replace(B, 'main'), compareEndpoint.replace(H, H.slice(0, 12)),
+    compareEndpoint.replace('...', '..'), compareEndpoint.replace('page=1', 'page=101'), compareEndpoint + '&ref=main',
+    compareEndpoint.split('?')[0]!, 'https://api.github.com/' + compareEndpoint]) assert.throws(() => assertEndpoint(denied));
   assert.doesNotThrow(() => assertEndpoint('repos/a/b/git/ref/heads/feature%2Ftarget'));
   assert.doesNotThrow(() => assertEndpoint('repos/a/b/git/ref/heads/' + encodeURIComponent('分支/目标')));
   for (const path of ['repos/a/b/git/matching-refs/heads/main','repos/a/b/git/ref/tags/main','repos/a/b/git/ref/heads/feature/target','repos/a/b/git/ref/heads/%2e%2e','repos/a/b/git/ref/heads/..%2Fx','repos/a/b/git/ref/heads/main%3Ftoken%3Dx','repos/a/b/git/ref/heads/x%5Cy','repos/a/b/git/ref/heads/main?x=1','repos/a/b/git/ref/heads/%ZZ','repos/a/b/git/ref/heads/x%2F.git','repos/a/b/git/ref/heads/x.lock']) assert.throws(() => assertEndpoint(path));
@@ -60,18 +66,41 @@ test('gh fixes github.com even when GH_HOST selects another existing identity', 
   await writeFile(join(root, 'gh'), `#!${process.execPath}\nconst fs=require('node:fs'); fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({args:process.argv.slice(2),host:process.env.GH_HOST})); process.stdout.write('HTTP/2.0 200 OK\\r\\n\\r\\n{}');\n`, { mode: 0o700 });
   const path = process.env.PATH, host = process.env.GH_HOST;
   process.env.PATH = `${root}:${path}`; process.env.GH_HOST = 'enterprise.example.invalid';
-  try { assert.equal((await new GhTransport().get('repos/example/project/pulls/12')).status, 200); }
+  try {
+    const gh = new GhTransport();
+    assert.equal((await gh.get('repos/example/project/pulls/12')).status, 200);
+    assert.equal((await gh.get(compareEndpoint)).status, 200);
+  }
   finally { process.env.PATH = path; if (host === undefined) delete process.env.GH_HOST; else process.env.GH_HOST = host; }
   const value = JSON.parse(await readFile(record, 'utf8'));
   assert.equal(value.host, 'enterprise.example.invalid'); // No hidden identity/environment migration.
   assert.equal(value.args[value.args.indexOf('--hostname') + 1], 'github.com');
   assert.equal(value.args[value.args.indexOf('--method') + 1], 'GET');
+  assert.equal(value.args.at(-1), compareEndpoint);
 });
 
-test('fixed Git diff uses merge base and leaves an author checkout/index unchanged', async t => {
+test('relay gives the configured connector a fixed Compare GET and keeps its headerless response', async t => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'tongxu-relay-compare-')); t.after(() => rm(root, { recursive: true, force: true }));
+  const relay = new RelayTransport(root, 3000);
+  await assert.rejects(relay.get(compareEndpoint.replace(B, 'main')), /invalid_read_endpoint/);
+  const pending = relay.get(compareEndpoint);
+  let request: { id: string; method: string; endpoint: string } | undefined;
+  for (let i = 0; i < 100 && !request; i++) {
+    try { request = JSON.parse(await readFile(join(root, 'request.json'), 'utf8')); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; await delay(10); }
+  }
+  assert.ok(request); assert.equal(request.method, 'GET'); assert.equal(request.endpoint, compareEndpoint);
+  const body = '{"commits":[]}';
+  await writeFile(join(root, 'reply.tmp'), JSON.stringify({ id: request.id, status: 200, body }), { mode: 0o600 });
+  await rename(join(root, 'reply.tmp'), join(root, 'response.json'));
+  assert.deepEqual(await pending, { body, status: 200, headers: {}, provenance: 'connector-json-no-http-headers' });
+});
+
+test('fixed Git diff requires complete history and leaves an author checkout/index unchanged', async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'tongxu-git-')); t.after(() => rm(root, { recursive: true, force: true }));
   const g = async (...args: string[]) => (await exec('git', ['-C', root, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args])).stdout.trim();
-  await g('init', '-b', 'main'); await writeFile(join(root, 'file'), 'base\n'); await g('add', '.'); await g('commit', '-m', 'base');
+  await g('init', '-b', 'main'); await g('commit', '--allow-empty', '-m', 'earlier ancestor');
+  await writeFile(join(root, 'file'), 'base\n'); await g('add', '.'); await g('commit', '-m', 'base');
   const mergeBase = await g('rev-parse', 'HEAD');
   await g('switch', '-c', 'candidate'); await writeFile(join(root, 'file'), 'candidate\n'); await g('commit', '-am', 'candidate');
   const head = await g('rev-parse', 'HEAD');
@@ -79,18 +108,24 @@ test('fixed Git diff uses merge base and leaves an author checkout/index unchang
   const base = await g('rev-parse', 'HEAD');
   await writeFile(join(root, 'file'), 'author dirty state\n');
   const status = await g('status', '--porcelain=v1'); const index = hash(await readFile(join(root, '.git/index')));
-  const result = await readFixedObjects({ repository: 'a/b', pr: 1, H: head, B: base, targetRef: 'main', mergeBase: null, observedAt: 'fixture' }, root);
+  const candidate = { repository: 'a/b', pr: 1, H: head, B: base, targetRef: 'main', mergeBase: null, observedAt: 'fixture' };
+  const result = await readFixedObjects(candidate, root);
   assert.equal(result.mergeBase, mergeBase); assert.deepEqual(result.files, ['file']); assert.deepEqual(result.commits, [head]);
   assert.match(result.patch.toString(), /\+candidate/); assert.doesNotMatch(result.patch.toString(), /author dirty|target progressed/);
   assert.equal(await g('status', '--porcelain=v1'), status); assert.equal(hash(await readFile(join(root, '.git/index'))), index); assert.equal(await g('rev-parse', 'HEAD'), base);
-  await assert.rejects(() => readFixedObjects({ repository: 'a/b', pr: 1, H, B: base, targetRef: 'main', mergeBase: null, observedAt: 'fixture' }, root));
+  await assert.rejects(() => readFixedObjects({ ...candidate, H }, root));
+  const shallow = join(root, 'shallow.git');
+  await g('clone', '--bare', '--no-single-branch', '--depth=2', pathToFileURL(root).href, shallow);
+  assert.equal(await g('-C', shallow, 'rev-parse', '--is-shallow-repository'), 'true');
+  assert.equal(await g('-C', shallow, 'merge-base', base, head), mergeBase);
+  await assert.rejects(() => readFixedObjects(candidate, shallow), /git_history_incomplete/);
 });
 
 test('real CLI process survives SIGKILL via a new relay session; old raw page stays immutable', { timeout: 15_000 }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'tongxu-process-')); t.after(() => rm(root, { recursive: true, force: true }));
   const bin = join(root, 'bin'); await mkdir(bin);
   // Only Git transport is a fixture here; production Git calculations have their own real fixture above.
-  await writeFile(join(bin, 'git'), `#!${process.execPath}\nconst a=process.argv.slice(2); if(a.includes('rev-parse')) process.stdout.write(a.at(-1).slice(0,40)+'\\n'); else if(a.includes('merge-base')) process.stdout.write('${M}\\n'); else if(a.includes('--name-only')) process.stdout.write('file\\0'); else if(a.includes('rev-list')) process.stdout.write('${H}\\n'); else if(a.includes('diff')) process.stdout.write('patch');\n`, { mode: 0o700 });
+  await writeFile(join(bin, 'git'), `#!${process.execPath}\nconst a=process.argv.slice(2); if(a.includes('--is-shallow-repository')) process.stdout.write('false\\n'); else if(a.includes('rev-parse')) process.stdout.write(a.at(-1).slice(0,40)+'\\n'); else if(a.includes('merge-base')) process.stdout.write('${M}\\n'); else if(a.includes('--name-only')) process.stdout.write('file\\0'); else if(a.includes('rev-list')) process.stdout.write('${H}\\n'); else if(a.includes('diff')) process.stdout.write('patch');\n`, { mode: 0o700 });
   const output = join(root, 'out');
   const initial = Array.from({ length: 101 }, (_, i) => ({ id: i + 1, body: `comment ${i + 1}` }));
   async function start(relay: string, resume: boolean, stopOnPage2: boolean): Promise<number | null> {

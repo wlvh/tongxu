@@ -1,5 +1,7 @@
 import { PublicationHttp,ordinaryFile } from './publication-http.js';
 import {join} from 'node:path';
+import {readdir} from 'node:fs/promises';
+import {setTimeout as delay} from 'node:timers/promises';
 import { canonical } from './comparison.js';
 import { privateDirectory,hash } from './snapshot.js';
 import { shaPattern,validBranchRef } from './contract.js';
@@ -80,27 +82,73 @@ export function interpretEventSource(p:EventProfile,pr:number,records:SourceRead
   return {complete:gaps.length===0,candidate,semantic,semanticSha256:hash(canonical(semantic)),gaps:[...new Set(gaps)],prReportedBase:first?.base?.sha??null,nonAtomicRemoteObservation:true,modelTasksStarted:0};
 }
 
-export async function readEventSource(profile:EventProfile,pr:number,directory:string,knownPublished:Array<{id:number;bodySha256:string}>=[]):Promise<EventSourceObservation>{
+export async function readEventSource(profile:EventProfile,pr:number,directory:string,knownPublished:Array<{id:number;bodySha256:string}>=[],fixWindow?:{until:number;running:()=>boolean}):Promise<EventSourceObservation>{
   const p=parseEventProfile(Buffer.from(canonical(profile)));if(!p.prs.includes(pr))throw new Error('event_subject_not_registered');
   await privateDirectory(directory,true);const records:SourceRead[]=[];let total=0,transportGap:string|null=null;
   const http=(H:string,target:string)=>new PublicationHttp(directory,p.ghExecutable,p.ghSha256,p.repository,pr,H,target,true,p.executionKind==='github'),root=`repos/${p.repository}`;
-  const get=async(client:PublicationHttp,kind:string,endpoint:string,page=1)=>{
-    const reply=await client.request('GET',endpoint);total+=reply.body.length;if(total>maxBytes)throw new Error('event_source_aggregate_limit');
-    const record={kind,endpoint,page,status:reply.status,body:reply.body,headers:reply.headers,directory:reply.directory};records.push(record);
+  const get=async(client:PublicationHttp,kind:string,endpoint:string,page=1,output=records)=>{
+    // Only a periodic poll of an active fix may spend the remaining time on
+    // an empty opening GET. Keep all captures in this poll. Never retry a
+    // partial HTTP reply as an outage or discard any observed candidate.
+    const window=kind==='pr'&&!records.length?fixWindow:undefined;
+    let reply;
+    for(let attempt=0;;attempt++){
+      try{reply=await client.request('GET',endpoint);break;}
+      catch(error){
+        if(!(error instanceof Error)||!['publication_http_response_unknown','publication_http_timeout'].includes(error.message))throw error;
+        if(attempt>=(window?5:1))throw error;
+        const wait=1000*2**attempt;
+        if(window){
+          const captures=await readdir(directory);
+          if(captures.length!==attempt+1)throw error;
+          for(const capture of captures){
+            const output=await ordinaryFile(join(directory,capture,'stdout.http'),0).catch(()=>null);
+            if(output?.length!==0)throw error;
+          }
+          if(!window.running()||!(Date.now()+wait<window.until))throw error;
+        }
+        await delay(wait);
+        if(window&&(!window.running()||!(Date.now()<window.until)))throw error;
+      }
+    }
+    total+=reply.body.length;if(total>maxBytes)throw new Error('event_source_aggregate_limit');
+    const record={kind,endpoint,page,status:reply.status,body:reply.body,headers:reply.headers,directory:reply.directory};output.push(record);
     const exit=JSON.parse((await ordinaryFile(join(reply.directory,'exit.json'),64*1024)).toString());if(exit.code!==0||exit.signal!==null||exit.failure!==null)throw new Error('event_source_process_failed');return record;
   };
   try{
-    const initial=http('0'.repeat(40),'source-read-placeholder'),first=decode(await get(initial,'pr',`${root}/pulls/${pr}`));
+    const initial=http('0'.repeat(40),'source-read-placeholder'),endpoint=`${root}/pulls/${pr}`;
+    const first=decode(await get(initial,'pr',endpoint));
     if(first.number!==pr||first.base?.repo?.id!==p.repositoryId||first.base.repo.full_name?.toLowerCase()!==p.repository.toLowerCase()||!shaPattern.test(first.head?.sha??'')||!validBranchRef(first.base?.ref))throw new Error('event_initial_candidate_invalid');
     const fixed=http(first.head.sha,first.base.ref),ref=`${root}/git/ref/heads/${encodeURIComponent(first.base.ref)}`;await get(fixed,'target',ref);
-    for(const [kind,path] of [['comments',`issues/${pr}/comments`],['inline',`pulls/${pr}/comments`],['reviews',`pulls/${pr}/reviews`],['checks',`commits/${first.head.sha}/check-runs?filter=latest&`],['statuses',`commits/${first.head.sha}/statuses`]] as const){
+    const sources=[['comments',`issues/${pr}/comments`],['inline',`pulls/${pr}/comments`],['reviews',`pulls/${pr}/reviews`],['checks',`commits/${first.head.sha}/check-runs?filter=latest&`],['statuses',`commits/${first.head.sha}/statuses`]] as const;
+    const pages=async([kind,path]:typeof sources[number],output:SourceRead[])=>{
       for(let page=1;page<=10;page++){
-        const endpoint=`${root}/${path}${kind==='checks'?'':'?'}per_page=100&page=${page}`,r=await get(fixed,kind,endpoint,page);
+        const endpoint=`${root}/${path}${kind==='checks'?'':'?'}per_page=100&page=${page}`,r=await get(fixed,kind,endpoint,page,output);
         if(r.status!==200||!next(r))break;
       }
+    };
+    if(fixWindow){
+      // Separate endpoints can overlap inside the same PR/ref bracket.
+      // Drain all reads before releasing the poll, even on partial failure.
+      const groups=sources.map(():SourceRead[]=>[]);
+      const results=await Promise.allSettled(sources.map((source,i)=>pages(source,groups[i]!)));
+      records.push(...groups.flat());
+      if(total>maxBytes)throw new Error('event_source_aggregate_limit');
+      const failed=results.find(r=>r.status==='rejected');
+      // A middle page failure is blocking, but the closing pair may also
+      // reveal a concurrent change to the PR or its target.
+      if(failed)transportGap=failed.reason instanceof Error?failed.reason.message:'event_source_unavailable';
+      // Neither closing read uses the result of the other. Keep both behind
+      // all pages and preserve the same order in the recorded evidence.
+      const prEnd:SourceRead[]=[],targetEnd:SourceRead[]=[];
+      const closed=await Promise.allSettled([get(fixed,'pr',endpoint,1,prEnd),get(fixed,'target',ref,1,targetEnd)]);
+      records.push(...prEnd,...targetEnd);
+      for(const result of closed)if(result.status==='rejected')throw result.reason;
+    }else{
+      for(const source of sources)await pages(source,records);
+      await get(fixed,'pr',endpoint);await get(fixed,'target',ref);
     }
-    await get(fixed,'pr',`${root}/pulls/${pr}`);await get(fixed,'target',ref);
-  }catch(e){transportGap=e instanceof Error?e.message:'event_source_unavailable';}
+  }catch(e){transportGap??=e instanceof Error?e.message:'event_source_unavailable';}
   const result=interpretEventSource(p,pr,records,transportGap,knownPublished),value=Object.freeze({profileSha256:hash(canonical(p)),pr,records,result,transportGap,knownPublished,observedAt:new Date().toISOString()});observations.add(value);return value;
 }
 export function requireEventSource(value:EventSourceObservation,p:EventProfile,pr:number){
