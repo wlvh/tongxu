@@ -313,6 +313,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       }:undefined;
       const evidence=original!==undefined?{
         phase:taskAndEvidence.phase??name,
+        ...(name==='impact-initial'&&taskAndEvidence.readingGuide?{readingGuide:taskAndEvidence.readingGuide}:{}),
         ...(taskAndEvidence.acceptanceScope?acceptance:{}),
         instructions:'Use the originalInput file as the source for this review. Use the native tools to read its relevant sections and inspect the assigned Git checkout. Its task, source evidence and reports are the complete supplied material for this turn. '+
           (taskAndEvidence.acceptanceScope?'Record any missing proof that could affect this PR verdict. Keep later obligations in the report. ':
@@ -509,6 +510,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const revalidation=host.request.historicalWorkRevalidation?(host.request.projectWorkVerification??
     host.q.formalReviews().state(host.operation).stages.find((s:ReturnType<FormalReviews['stage']>)=>s.stage.key==='round-'+host.request.round+'/test-1')?.returned?.result):undefined;
   const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,
+    ...(phase==='independent-initial'&&material.readingGuide?{readingGuide:material.readingGuide}:{}),
     ...(revalidation?{publishedWorkRevalidation:{tests:revalidation.tests,binding:revalidation.binding}}:{}),
     ...protocol});
   const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),limitFor(name))] as const)));

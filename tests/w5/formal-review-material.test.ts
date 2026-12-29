@@ -203,7 +203,20 @@ test('both review inputs bind a candidate-specific reference without inlining or
  const raw=canonical({...request.candidate,files:[{path:name,bytes:Buffer.byteLength(data),sha256:hash(data)}]});
  await writeFile(path,raw);
  const reviewEvidence={path,sha256:hash(raw)},m=await formalReviewMaterial({...request,reviewEvidence});
- assert.deepEqual(m.reviewEvidence,reviewEvidence);assert.ok(!canonical(m).includes(data));
+ assert.deepEqual(m.reviewEvidence,reviewEvidence);assert.ok(!canonical(m).includes(data));assert.ok(!('readingGuide' in m));
+ const guided=async(file:string)=>{
+   const bytes=canonical({...JSON.parse(raw),readingGuide:{changes:'checkpoint batch',unresolved:'live handoff',
+     scope:'Only prior candidate',sources:[{file,purpose:'original signed results'}]}});
+   await writeFile(path,bytes);
+   return formalReviewMaterial({...request,reviewEvidence:{path,sha256:hash(bytes)}});
+ };
+ const first=await guided(name);
+ assert.deepEqual(first.readingGuide?.index,first.reviewEvidence);
+ assert.equal(first.readingGuide?.candidate,request.candidate.H);assert.equal(first.readingGuide?.base,request.candidate.B);
+ assert.equal(canonical(first),canonical(await guided(name)));
+ await assert.rejects(guided('../outside'),/review_evidence_changed/);
+ await writeFile(path,raw);
+ assert.equal((await formalReviewMaterial({...request,reviewEvidence})).sha256,m.sha256);
  await assert.rejects(checkReviewEvidence({...request.candidate,H:request.candidate.B},reviewEvidence),/review_evidence_changed/);
  await writeFile(join(root,name),'different');
  await assert.rejects(checkReviewEvidence(request.candidate,reviewEvidence),/review_evidence_changed/);
