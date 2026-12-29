@@ -30,7 +30,7 @@ import {agyClosedSession} from './agy-permissions.js';
 import {cancelledAgyVerification,verifyInterruptedInitialPeer,peerLoginRequired,proveInvalidFormalReview,proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,checkMaterialPrefix,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
 import {formalPeerClosureKey,formalPeerCompany,formalPeerIsAgy,formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,verifyFormalAgyPeer,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
-import {formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,type FormalFixClosureProof,type FormalFixValidation} from './formal-fix-closure.js';
+import {returnedRepairStages,formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,type FormalFixClosureProof,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalIntegrationStores} from './formal-integration-review.js';
 import {ownedProcessGroupEnded} from './repair-workspace.js';
 import type {QueueStore} from './queue-store.js';
@@ -230,7 +230,9 @@ export class FormalReviews{
     const rounds=current.filter(s=>/^fact-[1-3]$/.test(s.stage.key.slice(prefix.length))).length;
     const {basis,batch,fact,peer,lastKey}=this.verifiedBasis(f,rows,rounds);
     const decision=this.checkedRepairDecision(id);
-    if(!decision&&(!basis.eligible.length||basis.unresolved.length||current.at(-2)?.stage.key!==lastKey))
+    const repair=returnedRepairStages(current,prefix);
+    if(!repair||repair.prior?.stage.key!==(decision?prefix+'repair-scope':lastKey)||
+       !decision&&(!basis.eligible.length||basis.unresolved.length))
       throw Error('formal_repair_scope_unverified');
     return {scope:decision?.scope,fact,peer,rounds,batch};
   }
@@ -1537,12 +1539,12 @@ export class FormalReviews{
       'operation/tests/formal-final'):null;
     const canResumePreparedTest=!!testDirectory&&holdsTarget&&!stored&&!stopped&&!failedFix&&!fixWorkspaceRelease&&canReadFixOriginals&&
       !!f.request.nativePrimaryWorkspace&&f.request.nativePrimaryWorkspace.restriction!=='read-only'&&!f.request.peerMode&&
-      roundStages.at(-1)?.stage.key===roundPrefix+'fix'&&roundStages.every(s=>s.dispatched&&s.returned)&&
+      !!returnedRepairStages(roundStages,roundPrefix)&&roundStages.every(s=>s.dispatched&&s.returned)&&
       !!lstatSync(join(testDirectory,'input.json'),{throwIfNoEntry:false})?.isFile()&&
       !['test-continuation.json','result.json','runtime/probe','runtime/connection.json','runtime/observation-continuation.json']
         .some(n=>lstatSync(join(testDirectory,n),{throwIfNoEntry:false}))&&
       (!existsSync(join(testDirectory,'runtime'))||f.events.slice(f.events.findLastIndex(e=>
-        e.kind==='formal_review_stage_returned'&&e.data.key===roundPrefix+'fix')+1)
+        e.kind==='formal_review_stage_returned'&&e.data.key===roundStages.at(-1)?.stage.key)+1)
         .some(e=>e.kind==='formal_review_progress'&&e.data.phase==='waiting'&&e.data.detail?.reason==='docker_existing_runtime_unavailable'));
     const fixKey=roundPrefix+'fix';
     const fixContinuations=f.events.filter(e=>e.kind==='formal_review_fix_continued'&&e.data.key===fixKey)

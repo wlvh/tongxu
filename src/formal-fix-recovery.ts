@@ -9,7 +9,7 @@ import {readLatestProjectToolValidation} from './implementation-validation.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution} from './formal-project-work-tests.js';
 import {formalRepairRevisions,formalRepairSupplementDefinition,readRepairInbox} from './formal-repair-inbox.js';
 import {dualReviewDecision,formalDisagreements,isFormalCoverageFinding,validateFormalReview} from './formal-review-contract.js';
-import {observeFormalFixClosure,formalFixFailureReason,formalTestController,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
+import {returnedRepairStages,observeFormalFixClosure,formalFixFailureReason,formalTestController,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalPeerSummary} from './formal-peer.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
 import type {FormalReviews} from './formal-review-store.js';
@@ -68,10 +68,7 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   let independentPlan:TestPlan={workspace,candidate:plan.candidate,project:plan.project!};
 
   const stages=state.stages as Stage[];
-  const repaired=records.stage(state.operation,key('fix')),followup=stages.find(s=>s.stage.key===key('fix-supplement'));
-  if(repaired.returned?.result.decision!=='repaired'||
-     followup&&!['repaired','no_change','needs_owner','needs_evidence'].includes(followup.returned?.result.decision))unknown();
-  const activeStage=followup??repaired,reportStage=followup?.returned?.result.decision==='repaired'?followup:repaired;
+  const {repaired,followup,activeStage,reportStage}=returnedRepairStages(stages,prefix,true)??unknown();
   const work=request.projectWork;
   const inbox=work?await readRepairInbox(request.directory,round,work,'before-repair',retain):[];
   const after=work?await readRepairInbox(request.directory,round,work,'after-repair',retain):[];

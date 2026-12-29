@@ -696,14 +696,30 @@ export async function inspectInterruptedFix(state:State){
     treeSha256:treeHash(current),indexSha256,interruptedSources:verified.interruptedSources,...interrupted};
 }
 
+// A no-change follow-up owns the final turn, but the preceding repair
+// still owns the report for the tested bytes. Never skip an intervening turn.
+export function returnedRepairStages(rows:Stage[],prefix:string,allowBlocked=false){
+  const current=rows.filter(s=>s.stage.key.startsWith(prefix));
+  const fixes=current.filter(s=>s.stage.role==='fix');
+  const [repaired,followup]=fixes;
+  if(!repaired||fixes.length>2||repaired.stage.key!==prefix+'fix'||repaired.returned?.result.decision!=='repaired'||
+     current.at(-fixes.length)!==repaired||fixes.some(s=>!s.dispatched||!s.returned)||
+     followup&&(followup.stage.key!==prefix+'fix-supplement'||current.at(-1)!==followup||
+       !['repaired','no_change',...(allowBlocked?['needs_owner','needs_evidence']:[])].includes(followup.returned!.result.decision)))return;
+  return {repaired,followup,activeStage:followup??repaired,
+    reportStage:followup?.returned?.result.decision==='repaired'?followup:repaired,prior:current.at(-fixes.length-1)};
+}
+
 export async function inspectPreparedFixTest(state:State){
-  const round=state.executionRound,request=state.request,stage='round-'+round+'/fix';
+  const round=state.executionRound,request=state.request;
+  const {activeStage,reportStage}=returnedRepairStages(state.stages,'round-'+round+'/')??unknown();
+  const stage=activeStage.stage.key;
   const root=join(request.directory,round===request.round?'project':'project-round-'+round);
   const lease=JSON.parse(fixedBytes(join(root,'workspace','.git','tongxu-writer.json')).toString()) as Lease;
   if(!state.holdsTarget||state.stopped||state.terminal||state.failedFix||state.fixWorkspaceRelease||!state.canCheckEndedFix||
      !request.nativePrimaryWorkspace||request.nativePrimaryWorkspace.restriction==='read-only'||request.peerMode||
      state.stages.at(-1)?.stage.key!==stage||processState(lease.controllerPid)!=='ended')unknown();
-  const verified=await verifyFixTransports(state,{round,stage,reportStage:stage,lease});
+  const verified=await verifyFixTransports(state,{round,stage,reportStage:reportStage.stage.key,lease});
   const {operation,workspace,plan,project,grant,files,last,json,controller}=verified;
   const testDirectory=join(operation,'tests','formal-final');
   if(canonical(directoryNames(join(operation,'tests')))!==canonical(['formal-final'])||
@@ -723,7 +739,7 @@ export async function inspectPreparedFixTest(state:State){
     for(const [path,digest] of Object.entries(files))if(hash(fixedBytes(path))!==digest)unknown();
   };
   check();
-  return {plan,lease,grant,initial,current:prior.current,workspace,operation,stage:last.stage,report:last.returned!.result,
+  return {plan,lease,grant,initial,current:prior.current,workspace,operation,stage:last.stage,report:reportStage.returned!.result,
     native:last.returned!.proof.native,check,testDirectory,treeSha256:prior.inputHash,controller};
 }
 function sameProjectContract(project:ProjectContract,requested:Row){

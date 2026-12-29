@@ -34,7 +34,7 @@ import {prepareProjectRepair,testProject,continueProjectTest,projectTestPlan,pro
 import {readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import type {FormalCombinationBinding} from './project-work.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
-import {inspectInterruptedFix,formalTestController,formalFixFailureReason,observeFormalFixClosure,inspectPreparedFixTest,type FormalFixClosureProof,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
+import {returnedRepairStages,inspectInterruptedFix,formalTestController,formalFixFailureReason,observeFormalFixClosure,inspectPreparedFixTest,type FormalFixClosureProof,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalFixOriginalControllerActive,formalFixRecordStages,recoverEndedFormalFix} from './formal-fix-recovery.js';
 import {closedFormalCodexPeer,formalPeerIsAgy,formalPeerNative,formalPeerSummary,type FormalPeerMode,type FormalPeerSystems} from './formal-peer.js';
 type Row=Record<string,any>;
@@ -1108,11 +1108,19 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const work=this.request.projectWork;
   const inbox=work?await readRepairInbox(this.directory,this.round,work):[];
   const after=work?await readRepairInbox(this.directory,this.round,work,'after-repair'):[];
-  if(!inbox||!after||after.length)throw Error('formal_repair_inbox_binding_changed');
-  if(!records.originalStageInputIncludes(this.operation,stage.key,body=>body.stage==='authorized-repair'&&
-      canonical(body.repairScope)===canonical(repairScope)&&canonical(body.batch)===canonical(batch)&&
+  const {repaired,followup}=returnedRepairStages(state.stages,prefix)!;
+  if(!inbox||!after||!!after.length!==!!followup)throw Error('formal_repair_inbox_binding_changed');
+  const sameDecision=(body:Row)=>body.stage==='authorized-repair'&&canonical(body.repairScope)===canonical(repairScope)&&
+    canonical(body.batch)===canonical(batch);
+  const unchanged=followup?.returned?.result.decision==='no_change';
+  const index=unchanged?hash(await gitReadOnly(workspace,['ls-files','--stage','-z'])):undefined;
+  if(!records.originalStageInputIncludes(this.operation,repaired.stage.key,body=>sameDecision(body)&&
       canonical(body.projectSupplements?.items??[])===canonical(inbox)&&
-      canonical(body.fact)===canonical(fact)&&canonical(body.assessed)===canonical(peer)))
+      canonical(body.fact)===canonical(fact)&&canonical(body.assessed)===canonical(peer))||
+     followup&&!records.originalStageInputIncludes(this.operation,followup.stage.key,body=>sameDecision(body)&&
+       body.checkpoint==='after-original-repair'&&canonical(body.projectSupplements?.items)===canonical(after)&&
+       canonical(body.previousRepair)===canonical(repaired.returned!.result)&&
+       (!unchanged||body.previousTreeSha256===inspected.treeSha256&&body.previousIndexSha256===index)))
     throw new Error('formal_repair_scope_unverified');
   // A dedicated recovery host can only test the already returned tree.
   // Never use this path to authorize a model turn, even after the test.
@@ -1120,7 +1128,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   this.plan=plan;
   this.active=stage;
   await this.refresh(stage,[this.request.authorization.test]);
-  const plans=await this.admitRepairRevisions(inbox);
+  const plans=await this.admitRepairRevisions([...inbox,...after]);
   this.q.reviewRecords().formalFixAllowed(this.operation);
   check();
   const effect=(send?:()=>void)=>this.effect(stage,send??(()=>{}));

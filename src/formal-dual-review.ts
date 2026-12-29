@@ -809,6 +809,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           material,batch,...limitation,previousRepair:result.report,...(previousRepair?{previousTreeSha256:previousRepair.treeSha256,previousIndexSha256:previousRepair.indexSha256}:{}),projectSupplements:supplements(latest),responseShape:schema});
         const next=await capturePrompt('fix-supplement',followup,schema,original);
         if(next.report.decision!=='no_change')result=next;
+        else if(previousRepair&&(hash(JSON.stringify(await original.gate.observeEndedNativeChanges()))!==previousRepair.treeSha256||
+          await indexDigest()!==previousRepair.indexSha256))throw Error('formal_native_fix_report_change_mismatch');
       }
     }
     if(result.report.decision!=='repaired'){

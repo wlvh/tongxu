@@ -147,3 +147,160 @@ test('formal fix refusal reads the dispatched continuation after multiple resume
  assert.equal(await read(),undefined);
  assert.equal((await f.calls()).length,0);
 });
+
+import {FormalReviewControls} from '../../src/formal-review-controls.js';
+import {startWorkbench} from '../../src/workbench.js';
+async function waitFor(check:()=>Promise<boolean>,interval=10){for(let i=0;i<1000;i++){if(await check())return;await new Promise(r=>setTimeout(r,interval));}throw new Error('formal_stop_fixture_timeout');}
+test('formal panel shares blockers across entries in one queue but allows the same branch in an independent queue',async t=>{
+ const a=await formalFixture(t,'pass',false,true),b=await formalFixture(t);
+ assert.notEqual(a.live.candidate.B,b.live.candidate.B);
+ assert.deepEqual([a.live.candidate.repository,a.live.candidate.target],[b.live.candidate.repository,b.live.candidate.target]);
+ const alias={...a.entry,id:'same-queue-entry',source:'same-queue-source'};
+ const other={...b.entry,id:'independent-entry',source:'independent-source'};
+ const catalog=join(a.root,'two-queues.json'),bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[a.entry,alias,other]});
+ await writeFile(catalog,bytes);
+ const controls=await FormalReviewControls.load(catalog,hash(bytes),[...a.sources,{...a.sources[0]!,id:alias.source},
+   {...b.sources[0]!,id:other.source}],undefined,async entry=>entry.id===other.id?b.live:a.live);
+ t.after(()=>controls.drain());
+ const first=await controls.prepare(a.entry.id,'first-queue');assert.equal(first.holdsTarget,true);
+ const entries=await controls.state();
+ assert.equal(entries[0]!.queue,entries[1]!.queue);assert.notEqual(entries[0]!.queue,entries[2]!.queue);
+ const {page:ui}=await import('../w7/github-projects-ui-fixture.js'),view=await ui();
+ view.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));
+ view.run('Object.assign(formalData(),'+JSON.stringify({loaded:true,available:true,entries})+')');
+ const panel=(entry:typeof alias,candidate:typeof a.live.candidate)=>view.run('formalReviewPanel('+JSON.stringify(entry.source)+','+
+   JSON.stringify({entry:entry.id,candidate})+')');
+ const startButton=(p:any)=>p.children.find((n:any)=>n.tag==='button'&&n.textContent==='启动正式审核');
+ const same=panel(alias,a.live.candidate),separate=panel(other,b.live.candidate);
+ assert.equal(startButton(same).disabled,true);
+ assert.match(JSON.stringify(same),/历史候选.*占用该目标分支/);
+ assert.equal(startButton(separate).disabled,false);
+ assert.doesNotMatch(JSON.stringify(separate),/占用该目标分支/);
+ const second=await controls.prepare(other.id,'second-queue');assert.equal(second.holdsTarget,true);
+ assert.equal(a.q.formalReviews().state(first.operation).holdsTarget,true);
+ assert.equal(b.q.formalReviews().state(second.operation).holdsTarget,true);
+});
+
+for(const http of [false,true])test('formal checks isolate an entry-local wait across queues and a cold reopen; http='+http,async t=>{
+ const a=await formalFixture(t),c=await formalFixture(t);
+ const other={...c.entry,id:'ready-entry',source:'ready-source'};
+ const sources=[...a.sources,{...c.sources[0]!,id:other.source}];
+ const catalog=join(a.root,'entry-checks.json');
+ const bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[a.entry,other]});
+ await writeFile(catalog,bytes);
+ const aParent=await a.controls.prepare(a.entry.id,'waiting-parent');
+ const initial=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,async entry=>entry.id===other.id?c.live:a.live);
+ const cParent=await initial.prepare(other.id,'ready-parent');await initial.drain();
+ for(const [f,parent] of [[a,aParent],[c,cParent]] as const)
+   f.q.formalReviews().finish(parent.operation,{status:'awaiting_publication',fix:{H1:f.live.candidate.H}});
+ const read=async(entry:{id:string})=>entry.id===other.id?c.live:a.live;
+ const visited:string[]=[];
+ let holdAutomatic:Promise<void>|undefined;
+ const prepare=t.mock.method(FormalReviewControls.prototype,'prepare',async function(
+   this:FormalReviewControls,id:string,_request:string,_previous:unknown,explicit:boolean
+ ){
+   visited.push(id);
+   if(id===a.entry.id){
+     if(!explicit)await holdAutomatic;
+     throw new Error(explicit?'formal_current_candidate_material_not_imported':'formal_next_verifier_preparation_requires_original_inspection');
+   }
+   return {...cParent,entry:other.id};
+ });
+ t.mock.method(FormalReviewControls.prototype,'begin',async()=>cParent);
+ const path=join(a.root,'entry-check-workbench.json');
+ await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Entry check fixture',
+   goal:'Isolate an entry-local wait',sources:sources.map(source=>({...source,title:source.id})),
+   formalReview:{path:catalog,sha256:hash(bytes)}}));
+ for(let reopen=0;reopen<2;reopen++){
+   if(!http){
+    const controls=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,read);
+    let release!:()=>void;holdAutomatic=new Promise<void>(resolve=>{release=resolve;});
+    try{
+      visited.length=0;
+      const automatic=controls.advance(false);
+      await waitFor(async()=>visited.includes(a.entry.id)&&visited.includes(other.id));
+      const manual=controls.advance(true,a.entry.id);
+      assert.deepEqual([...visited].sort(),[a.entry.id,other.id].sort());
+      release();
+      await Promise.all([automatic,manual]);
+      assert.equal(visited.filter(id=>id===a.entry.id).length,2);
+      const state=a.q.formalReviews().state(aParent.operation);
+      assert.equal(state.detail.reason,'formal_current_candidate_material_not_imported');
+      assert.equal(state.detail.foregroundChecks,1);
+    }finally{release();holdAutomatic=undefined;await controls.drain();}
+    continue;
+   }
+   const app=await startWorkbench(path,undefined,{formalSourceReader:read});
+   try{
+     const url=new URL(app.url);
+     visited.length=0;
+     const response=await fetch(url.origin+'/api/formal-review/'+other.id+'/check',{method:'POST',
+       headers:{Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'},body:'{}'});
+     assert.equal(response.status,200,await response.text());
+     assert.deepEqual(visited,[other.id]);
+   }finally{await app.close();}
+ }
+ prepare.mock.restore();
+});
+
+for(const shared of [true,false])for(const http of [false,true])test('damaged formal history is isolated before and after a selected check; shared='+shared+'; http='+http,async t=>{
+ const a=await formalFixture(t);
+ const original=await a.controls.prepare(a.entry.id,'damaged');
+ const records=a.q.formalReviews();
+ records.finish(original.operation,{status:'awaiting_publication',fix:{H1:a.live.candidate.H},fixture:'only this original is removed'});
+ const c=shared?a:await formalFixture(t);
+ const ready=shared?await a.packet({H:a.live.candidate.H,B:a.live.candidate.B,pr:2,target:'independent'}):{item:c.item};
+ const live=shared?{...a.live,candidate:{...a.live.candidate,pr:2,target:'independent'}}:c.live;
+ const entry={...c.entry,id:'ready-entry',source:'ready-source'},sources=[...a.sources,{id:entry.source,store:c.store,item:ready.item}];
+ const catalog=join(a.root,'damaged-history.json'),bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[a.entry,entry]});
+ await writeFile(catalog,bytes);
+ const read=async(e:{id:string})=>e.id===entry.id?live:a.live;
+ const controls=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,read);
+ t.after(()=>controls.drain());
+ const parent=await controls.prepare(entry.id,'ready');
+ c.q.formalReviews().finish(parent.operation,{status:'awaiting_publication',fix:{H1:live.candidate.H}});
+ const db=new DatabaseSync(join(a.store,'queue.sqlite'));
+ try{
+   if(shared){
+     // A healthy registration predating the routing field still belongs to C.
+     const registration=db.prepare("SELECT data FROM events WHERE kind='formal_review_registered' AND object=?").get(parent.operation) as {data:string};
+     const {value}=JSON.parse(registration.data);delete value.entry;
+     const bytes=Buffer.from(canonical(value)),sha256=hash(bytes);
+     db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);
+     db.prepare("UPDATE events SET data=? WHERE kind='formal_review_registered' AND object=?").run(canonical({value,sha256}),parent.operation);
+   }
+   const event=db.prepare("SELECT data FROM events WHERE kind='formal_review_terminal' AND object=?").get(original.operation) as {data:string};
+   assert.equal(db.prepare('DELETE FROM blobs WHERE hash=?').run(JSON.parse(event.data).sha256).changes,1);
+ }
+ finally{db.close();}
+ assert.equal(c.q.formalReviews().forEntry(entry.id,true)[0]?.operation,parent.operation);
+ const visited:string[]=[];
+ t.mock.method(FormalReviewControls.prototype,'prepare',async (id:string)=>{visited.push(id);return parent;});
+ t.mock.method(FormalReviewControls.prototype,'begin',async()=>parent);
+ await controls.advance(false);
+ assert.deepEqual(visited,[entry.id]);
+ visited.length=0;
+ await controls.advance(true,entry.id);
+ assert.deepEqual(visited,[entry.id]);
+ assert.deepEqual((await controls.state(entry.id)).map(item=>item.id),[entry.id]);
+ assert.equal((await controls.state()).find(item=>item.id===a.entry.id)?.problem,'formal_original_missing_or_changed');
+ if(!http)return;
+ const path=join(a.root,'damaged-history-workbench.json');
+ await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Damage isolation',goal:'Selected check',
+   sources:sources.map(source=>({...source,title:source.id})),formalReview:{path:catalog,sha256:hash(bytes)}}));
+ const app=await startWorkbench(path,undefined,{formalSourceReader:read});
+ try{
+   const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'};
+   visited.length=0;
+   const check=await fetch(url.origin+'/api/formal-review/'+entry.id+'/check',{method:'POST',headers,body:'{}'});
+   const value=await check.json() as any;
+   assert.equal(check.status,200,JSON.stringify(value));
+   assert.deepEqual(value.entries.map((item:any)=>item.id),[entry.id]);
+   assert.deepEqual(visited,[entry.id]);
+   const status=await fetch(url.origin+'/api/formal-review',{headers});
+   const state=await status.json() as any;
+   assert.equal(status.status,200,JSON.stringify(state));
+   assert.equal(state.entries.find((item:any)=>item.id===a.entry.id).problem,'formal_original_missing_or_changed');
+   assert.equal(state.entries.find((item:any)=>item.id===entry.id).requests[0].operation,parent.operation);
+ }finally{await app.close();}
+});

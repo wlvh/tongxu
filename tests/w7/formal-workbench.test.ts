@@ -1239,160 +1239,6 @@ for(const reverted of [false,true])test('formal PR description-only closeout rec
  assert.deepEqual(await f.calls(),[]);
 });
 
-test('formal panel shares blockers across entries in one queue but allows the same branch in an independent queue',async t=>{
- const a=await formalFixture(t,'pass',false,true),b=await formalFixture(t);
- assert.notEqual(a.live.candidate.B,b.live.candidate.B);
- assert.deepEqual([a.live.candidate.repository,a.live.candidate.target],[b.live.candidate.repository,b.live.candidate.target]);
- const alias={...a.entry,id:'same-queue-entry',source:'same-queue-source'};
- const other={...b.entry,id:'independent-entry',source:'independent-source'};
- const catalog=join(a.root,'two-queues.json'),bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[a.entry,alias,other]});
- await writeFile(catalog,bytes);
- const controls=await FormalReviewControls.load(catalog,hash(bytes),[...a.sources,{...a.sources[0]!,id:alias.source},
-   {...b.sources[0]!,id:other.source}],undefined,async entry=>entry.id===other.id?b.live:a.live);
- t.after(()=>controls.drain());
- const first=await controls.prepare(a.entry.id,'first-queue');assert.equal(first.holdsTarget,true);
- const entries=await controls.state();
- assert.equal(entries[0]!.queue,entries[1]!.queue);assert.notEqual(entries[0]!.queue,entries[2]!.queue);
- const {page:ui}=await import('./github-projects-ui-fixture.js'),view=await ui();
- view.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));
- view.run('Object.assign(formalData(),'+JSON.stringify({loaded:true,available:true,entries})+')');
- const panel=(entry:typeof alias,candidate:typeof a.live.candidate)=>view.run('formalReviewPanel('+JSON.stringify(entry.source)+','+
-   JSON.stringify({entry:entry.id,candidate})+')');
- const startButton=(p:any)=>p.children.find((n:any)=>n.tag==='button'&&n.textContent==='启动正式审核');
- const same=panel(alias,a.live.candidate),separate=panel(other,b.live.candidate);
- assert.equal(startButton(same).disabled,true);
- assert.match(JSON.stringify(same),/历史候选.*占用该目标分支/);
- assert.equal(startButton(separate).disabled,false);
- assert.doesNotMatch(JSON.stringify(separate),/占用该目标分支/);
- const second=await controls.prepare(other.id,'second-queue');assert.equal(second.holdsTarget,true);
- assert.equal(a.q.formalReviews().state(first.operation).holdsTarget,true);
- assert.equal(b.q.formalReviews().state(second.operation).holdsTarget,true);
-});
-
-for(const http of [false,true])test('formal checks isolate an entry-local wait across queues and a cold reopen; http='+http,async t=>{
- const a=await formalFixture(t),c=await formalFixture(t);
- const other={...c.entry,id:'ready-entry',source:'ready-source'};
- const sources=[...a.sources,{...c.sources[0]!,id:other.source}];
- const catalog=join(a.root,'entry-checks.json');
- const bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[a.entry,other]});
- await writeFile(catalog,bytes);
- const aParent=await a.controls.prepare(a.entry.id,'waiting-parent');
- const initial=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,async entry=>entry.id===other.id?c.live:a.live);
- const cParent=await initial.prepare(other.id,'ready-parent');await initial.drain();
- for(const [f,parent] of [[a,aParent],[c,cParent]] as const)
-   f.q.formalReviews().finish(parent.operation,{status:'awaiting_publication',fix:{H1:f.live.candidate.H}});
- const read=async(entry:{id:string})=>entry.id===other.id?c.live:a.live;
- const visited:string[]=[];
- let holdAutomatic:Promise<void>|undefined;
- const prepare=t.mock.method(FormalReviewControls.prototype,'prepare',async function(
-   this:FormalReviewControls,id:string,_request:string,_previous:unknown,explicit:boolean
- ){
-   visited.push(id);
-   if(id===a.entry.id){
-     if(!explicit)await holdAutomatic;
-     throw new Error(explicit?'formal_current_candidate_material_not_imported':'formal_next_verifier_preparation_requires_original_inspection');
-   }
-   return {...cParent,entry:other.id};
- });
- t.mock.method(FormalReviewControls.prototype,'begin',async()=>cParent);
- const path=join(a.root,'entry-check-workbench.json');
- await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Entry check fixture',
-   goal:'Isolate an entry-local wait',sources:sources.map(source=>({...source,title:source.id})),
-   formalReview:{path:catalog,sha256:hash(bytes)}}));
- for(let reopen=0;reopen<2;reopen++){
-   if(!http){
-    const controls=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,read);
-    let release!:()=>void;holdAutomatic=new Promise<void>(resolve=>{release=resolve;});
-    try{
-      visited.length=0;
-      const automatic=controls.advance(false);
-      await waitFor(async()=>visited.includes(a.entry.id)&&visited.includes(other.id));
-      const manual=controls.advance(true,a.entry.id);
-      assert.deepEqual([...visited].sort(),[a.entry.id,other.id].sort());
-      release();
-      await Promise.all([automatic,manual]);
-      assert.equal(visited.filter(id=>id===a.entry.id).length,2);
-      const state=a.q.formalReviews().state(aParent.operation);
-      assert.equal(state.detail.reason,'formal_current_candidate_material_not_imported');
-      assert.equal(state.detail.foregroundChecks,1);
-    }finally{release();holdAutomatic=undefined;await controls.drain();}
-    continue;
-   }
-   const app=await startWorkbench(path,undefined,{formalSourceReader:read});
-   try{
-     const url=new URL(app.url);
-     visited.length=0;
-     const response=await fetch(url.origin+'/api/formal-review/'+other.id+'/check',{method:'POST',
-       headers:{Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'},body:'{}'});
-     assert.equal(response.status,200,await response.text());
-     assert.deepEqual(visited,[other.id]);
-   }finally{await app.close();}
- }
- prepare.mock.restore();
-});
-
-for(const shared of [true,false])for(const http of [false,true])test('damaged formal history is isolated before and after a selected check; shared='+shared+'; http='+http,async t=>{
- const a=await formalFixture(t);
- const original=await a.controls.prepare(a.entry.id,'damaged');
- const records=a.q.formalReviews();
- records.finish(original.operation,{status:'awaiting_publication',fix:{H1:a.live.candidate.H},fixture:'only this original is removed'});
- const c=shared?a:await formalFixture(t);
- const ready=shared?await a.packet({H:a.live.candidate.H,B:a.live.candidate.B,pr:2,target:'independent'}):{item:c.item};
- const live=shared?{...a.live,candidate:{...a.live.candidate,pr:2,target:'independent'}}:c.live;
- const entry={...c.entry,id:'ready-entry',source:'ready-source'},sources=[...a.sources,{id:entry.source,store:c.store,item:ready.item}];
- const catalog=join(a.root,'damaged-history.json'),bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[a.entry,entry]});
- await writeFile(catalog,bytes);
- const read=async(e:{id:string})=>e.id===entry.id?live:a.live;
- const controls=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,read);
- t.after(()=>controls.drain());
- const parent=await controls.prepare(entry.id,'ready');
- c.q.formalReviews().finish(parent.operation,{status:'awaiting_publication',fix:{H1:live.candidate.H}});
- const db=new DatabaseSync(join(a.store,'queue.sqlite'));
- try{
-   if(shared){
-     // A healthy registration predating the routing field still belongs to C.
-     const registration=db.prepare("SELECT data FROM events WHERE kind='formal_review_registered' AND object=?").get(parent.operation) as {data:string};
-     const {value}=JSON.parse(registration.data);delete value.entry;
-     const bytes=Buffer.from(canonical(value)),sha256=hash(bytes);
-     db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);
-     db.prepare("UPDATE events SET data=? WHERE kind='formal_review_registered' AND object=?").run(canonical({value,sha256}),parent.operation);
-   }
-   const event=db.prepare("SELECT data FROM events WHERE kind='formal_review_terminal' AND object=?").get(original.operation) as {data:string};
-   assert.equal(db.prepare('DELETE FROM blobs WHERE hash=?').run(JSON.parse(event.data).sha256).changes,1);
- }
- finally{db.close();}
- assert.equal(c.q.formalReviews().forEntry(entry.id,true)[0]?.operation,parent.operation);
- const visited:string[]=[];
- t.mock.method(FormalReviewControls.prototype,'prepare',async (id:string)=>{visited.push(id);return parent;});
- t.mock.method(FormalReviewControls.prototype,'begin',async()=>parent);
- await controls.advance(false);
- assert.deepEqual(visited,[entry.id]);
- visited.length=0;
- await controls.advance(true,entry.id);
- assert.deepEqual(visited,[entry.id]);
- assert.deepEqual((await controls.state(entry.id)).map(item=>item.id),[entry.id]);
- assert.equal((await controls.state()).find(item=>item.id===a.entry.id)?.problem,'formal_original_missing_or_changed');
- if(!http)return;
- const path=join(a.root,'damaged-history-workbench.json');
- await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Damage isolation',goal:'Selected check',
-   sources:sources.map(source=>({...source,title:source.id})),formalReview:{path:catalog,sha256:hash(bytes)}}));
- const app=await startWorkbench(path,undefined,{formalSourceReader:read});
- try{
-   const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'};
-   visited.length=0;
-   const check=await fetch(url.origin+'/api/formal-review/'+entry.id+'/check',{method:'POST',headers,body:'{}'});
-   const value=await check.json() as any;
-   assert.equal(check.status,200,JSON.stringify(value));
-   assert.deepEqual(value.entries.map((item:any)=>item.id),[entry.id]);
-   assert.deepEqual(visited,[entry.id]);
-   const status=await fetch(url.origin+'/api/formal-review',{headers});
-   const state=await status.json() as any;
-   assert.equal(status.status,200,JSON.stringify(state));
-   assert.equal(state.entries.find((item:any)=>item.id===a.entry.id).problem,'formal_original_missing_or_changed');
-   assert.equal(state.entries.find((item:any)=>item.id===entry.id).requests[0].operation,parent.operation);
- }finally{await app.close();}
-});
-
 for(const boundary of ['during Git read','before wire send','on replay'])test('work-associated formal source response is fenced '+boundary,async t=>{
  const replay=boundary==='on replay';
  const {f,peer,candidate,binding,observed,open}=await combinationFormalFixture(t);
@@ -3745,7 +3591,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','exchange-refused','fact-refused','fact-wrong-id','fact-old-wrong-id','page-active','large-refusal','gap-before-page','cold-initial','cold-initial-repeated','cold-initial-repeated-changed','cold-initial-refused','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-primary-refusal','cold-peer-page-primary-invalid','cold-peer-page-peer-refusal','cold-peer-page-peer-invalid','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-test-recovery-full','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split','cold-verification-peer-writer-split','cold-verification-peer-writer-repeat-split','cold-verification-peer-writer-fix-gap-split','cold-verification-peer-writer-fix-gap-changed-split','cold-verification-peer-writer-fix-gap-repeat-split','cold-verification-peer-writer-fix-gap-repeat-changed-split','cold-verification-peer-writer-fix-gap-repeat-account-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage','unsent-primary-retry','unsent-primary-retry-intent','unsent-primary-retry-changed','unsent-primary-retry-notice'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','exchange-refused','fact-refused','fact-wrong-id','fact-old-wrong-id','page-active','large-refusal','gap-before-page','cold-initial','cold-initial-repeated','cold-initial-repeated-changed','cold-initial-refused','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-primary-refusal','cold-peer-page-primary-invalid','cold-peer-page-peer-refusal','cold-peer-page-peer-invalid','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-test-recovery-full','cold-mixed-test-recovery-ordinary','cold-mixed-test-recovery-supplement','cold-mixed-test-recovery-unchanged','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split','cold-verification-peer-writer-split','cold-verification-peer-writer-repeat-split','cold-verification-peer-writer-fix-gap-split','cold-verification-peer-writer-fix-gap-changed-split','cold-verification-peer-writer-fix-gap-repeat-split','cold-verification-peer-writer-fix-gap-repeat-changed-split','cold-verification-peer-writer-fix-gap-repeat-account-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage','unsent-primary-retry','unsent-primary-retry-intent','unsent-primary-retry-changed','unsent-primary-retry-notice'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='fact-old-wrong-id'?'formal primary old wrong ID uses its closed original without a new input':
@@ -3819,7 +3665,21 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const mixedDocker=mixed?JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')):null;
  const {f,peer}=await dualPrograms(t,'pass',mixedDocker??(unsent||primaryPermission||latePage?unusedDockerFixture:undefined),
    latePage?await pagedFormalProject(t,mixed,9):undefined,mode==='expired-after-initial'||unsent&&!retryPrimary,'normal',slow?300000:undefined);
- const fullTest=mode==='cold-mixed-test-recovery-full';
+ const associated=['cold-mixed-test-recovery-ordinary','cold-mixed-test-recovery-supplement','cold-mixed-test-recovery-unchanged'].includes(mode??'');
+ const followup=associated&&mode!=='cold-mixed-test-recovery-ordinary';
+ const unchanged=mode==='cold-mixed-test-recovery-unchanged';
+ const fullTest=mode==='cold-mixed-test-recovery-full'||associated&&!unchanged;
+ let ordinary:import('../../src/formal-project-work-tests.js').FormalWorkTest|undefined,workBinding:FormalCombinationBinding|undefined;
+ const receipt=randomUUID(),newRequirement='check the returned tree';
+ const readInbox:import('../../src/formal-repair-inbox.js').ReadRepairInbox=async(_work,id)=>followup&&id.endsWith('/after-repair')?[{
+    requestId:receipt,originalRequestId:receipt,text:newRequirement,receivedAt:new Date().toISOString(),
+    revision:{inputSha256:hash(receipt),reviewRun:randomUUID(),requirement:newRequirement,acceptance:[newRequirement],replies:[],
+      validation:{description:newRequirement,script:"import fs from 'node:fs';if(!fs.readFileSync('sample.js','utf8').endsWith('"+
+       (unchanged?'independent fix':'additional fix')+"'))throw Error('missing change')"}}
+ }]:[];
+ const verifyWork=async(binding:FormalCombinationBinding,readTest?:boolean)=>{
+   assert.deepEqual(binding,workBinding);return Object.assign(()=>{},readTest?{test:ordinary}:{});
+ };
  const testResume=peerFix&&!interruptedFix||!!mode?.startsWith('cold-mixed-test-recovery');
  if(testResume){
    const dep=join(f.root,'node_modules');await mkdir(dep);
@@ -3828,6 +3688,13 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    await writeFile(plan,canonical({...body,dependencyDirectory:dep}));
    const config=JSON.parse(await readFile(f.catalog,'utf8'));
    config.entries[0].repair.testPlanSha256=hash(await readFile(plan));await writeFile(f.catalog,canonical(config));
+   if(associated){
+     const dest=join(f.root,'ordinary-plan.json'),own=JSON.parse(await readFile(plan,'utf8'));
+     await writeFile(dest,canonical({...own,tools:[{...own.tools[0],id:'ordinary-check'}]}));
+     const testPlanSha256=hash(await readFile(dest));
+     const {projectTestPlan}=await import('../../src/project-repair.js');
+     ordinary={testPlan:dest,testPlanSha256,dependencyHash:(await projectTestPlan({testPlan:dest,testPlanSha256,generatedDirectories:[]})).dependencyHash};
+   }
    const original=fileOps.mkdir;
    const stop=t.mock.method(fileOps,'mkdir',async (...args:Parameters<typeof original>)=>{
      const value=await original(...args);
@@ -4121,6 +3988,11 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
          if(!fs.existsSync('.git/tongxu-writer.json')||(${fullTest}?!!context.repairScope:context.repairScope.publication!==false||
             context.repairScope.selected.join(',')!=='impact:fixed'||!context.repairScope.withheld.includes('impact:blocked')))
            throw Error('missing local scope');
+         if(context.checkpoint==='after-original-repair'){
+           if(context.projectSupplements.items[0].requestId!==${JSON.stringify(receipt)})throw Error('wrong inbox');
+           if(!${unchanged})fs.appendFileSync('sample.js',' additional fix');
+           finish({candidateH:context.candidate.H,decision:${unchanged}?'no_change':'repaired',report:'supplement reviewed'});return;
+         }
          fs.appendFileSync('sample.js','// independent fix');
          if(${interruptedFix})return interruptFix(${JSON.stringify(fixHistory)},'repair-command','git status --short');
          finish({candidateH:context.candidate.H,decision:'repaired',report:'local review fix'});return;
@@ -4377,7 +4249,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
      role:'formal_peer',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
  }};
  f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-   undefined,undefined,()=>snapshot);
+   undefined,undefined,()=>snapshot,associated?readInbox:undefined,associated?verifyWork:undefined);
  const [preview]=await f.controls.state();
  assert.ok(preview&&'nextFormalPeer' in preview&&preview.nextFormalPeer?.company==='Google');
  snapshot.roles.formal_peer!.model='claude-opus-5-5';
@@ -4394,7 +4266,13 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  }
  // An already sealed review from before scoped fixes became available.
  const priorPolicy=resumeMixed?t.mock.method(QueueFormalRoundHost.prototype,'allowsVerifiedRepair',()=>false):null;
- const prepared=await f.controls.prepare(f.entry.id,'formal-google-original');
+ const c=f.live.candidate;
+ const work=associated?{id:randomUUID(),account:7,repository:1,nodeId:'R_1',target:{source:'fixture',task:randomUUID(),operation:randomUUID(),requestId:randomUUID()}}:undefined;
+ if(work)workBinding={workId:work.id,version:1,H:c.H,issueBodySha256:hash(f.live.issue.body),
+   criteria:{requestId:work.target.requestId,testPlanSha256:ordinary!.testPlanSha256,requirements:{
+     goal:'Fixture adopted task',acceptance:['Registered test'],requirementSha256:f.entry.issue.bodySha256}},
+   kind:'direct',source:{H0:c.B,B:c.B,target:c.target,repository:c.repository}} as FormalCombinationBinding;
+ const prepared=await f.controls.prepare(f.entry.id,'formal-google-original',undefined,true,work?c:undefined,work,workBinding);
  await f.controls.begin(f.entry.id,prepared.operation);
  if(slow&&remote){
    await waitFor(()=>exists(history));
@@ -4506,7 +4384,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    const stdin=join(original.directory,'stdin.ndjson'),input=await readFile(stdin);
    await f.controls.drain();
    f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-     undefined,undefined,()=>snapshot);
+     undefined,undefined,()=>snapshot,associated?readInbox:undefined,associated?verifyWork:undefined);
    if(mode==='cold-initial-stopped'){
      await f.controls.stop(f.entry.id,prepared.operation);
      assert.equal((await f.controls.report(f.entry.id,prepared.operation)).canResumeReviewPage,false);
@@ -4518,7 +4396,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        assert.equal((await f.calls()).length,2);assert.equal((await peer.calls()).length,0);
        await f.controls.drain();
        f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-         undefined,undefined,()=>snapshot);
+         undefined,undefined,()=>snapshot,associated?readInbox:undefined,associated?verifyWork:undefined);
        await f.controls.begin(f.entry.id,prepared.operation);
        restored=await ended(f,prepared.operation);
        if(mode==='cold-initial-repeated-changed'){
@@ -4529,7 +4407,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        assert.equal(restored.fullStages[0].proof.initialContinuations.length,2);
        await f.controls.drain();
        f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-         undefined,undefined,()=>snapshot);
+         undefined,undefined,()=>snapshot,associated?readInbox:undefined,associated?verifyWork:undefined);
      }
      if(mode==='cold-initial-refused'){
        assert.equal(restored.canCheckRefusedReview,true,JSON.stringify(restored.detail));
@@ -4549,7 +4427,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        const reports=restored.fullStages.slice(0,-1),count=(await f.calls()).length+(await peer.calls()).length;
        await f.controls.drain();
        f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-         undefined,undefined,()=>snapshot);
+         undefined,undefined,()=>snapshot,associated?readInbox:undefined,associated?verifyWork:undefined);
        await f.controls.begin(f.entry.id,prepared.operation);
        restored=await ended(f,prepared.operation);
        assert.deepEqual(restored.fullStages.slice(0,reports.length),reports);
@@ -4590,7 +4468,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
      if(mode==='cold-before-page')await checkBlockedSubscription(report);
      await f.controls.drain();
      f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-       undefined,undefined,()=>snapshot);
+       undefined,undefined,()=>snapshot,associated?readInbox:undefined,associated?verifyWork:undefined);
      await f.controls.begin(f.entry.id,prepared.operation);
      restored=await ended(f,prepared.operation);
      assert.deepEqual(restored.fullStages.slice(0,3),original);
@@ -4600,7 +4478,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        const saved=restored.fullStages.slice(0,-1),inputs=(await f.calls()).length+(await peer.calls()).length;
        await f.controls.drain();
        f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-         undefined,undefined,()=>snapshot);
+         undefined,undefined,()=>snapshot,associated?readInbox:undefined,associated?verifyWork:undefined);
        await f.controls.begin(f.entry.id,prepared.operation);
        restored=await ended(f,prepared.operation);
        assert.deepEqual(restored.fullStages.slice(0,saved.length),saved);
@@ -4611,7 +4489,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
          const reopen=async()=>{
            await f.controls.drain();
            f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-             undefined,undefined,()=>snapshot);
+             undefined,undefined,()=>snapshot,associated?readInbox:undefined,associated?verifyWork:undefined);
            const current=await f.controls.report(f.entry.id,prepared.operation);
            assert.deepEqual(current.fullStages.slice(0,-1),prior);
            assert.deepEqual(await count(),before);
@@ -4692,7 +4570,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
            await inspect();
            await f.controls.drain();
            f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-             undefined,undefined,()=>snapshot);
+             undefined,undefined,()=>snapshot,associated?readInbox:undefined,associated?verifyWork:undefined);
            const noBilling=t.mock.method(QueueFormalRoundHost.prototype as any,'ensureSubscription',
              async()=>assert.fail('an already returned tree needs no model subscription'));
            await f.controls.begin(f.entry.id,prepared.operation,undefined,false,true);
@@ -4703,6 +4581,19 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
            assert.deepEqual(restored.fullStages,original);
            assert.equal((await f.calls()).length+(await peer.calls()).length,inputs);
            assert.ok(restored.result.fix.tested.passed);
+           if(associated){
+             const fix=restored.result.fix,{projectWorkVerification:attached,supplementVerification:extra}=fix.reviewFixRecord;
+             assert.equal(attached.binding.testPlanSha256,ordinary!.testPlanSha256);
+             assert.ok(attached.tests.passed);assert.equal(attached.tests.tools[0].id,'ordinary-check');
+             assert.notEqual(attached.tests.testPlanSha256,fix.tested.testPlanSha256);
+             assert.equal(attached.tests.T,fix.tested.T);
+             if(followup){
+               assert.ok(extra.tests.passed);assert.equal(extra.tests.T,fix.tested.T);
+               assert.equal(extra.tests.tools[0].id,'supplement-'+hash(receipt).slice(0,20));
+               assert.equal(fix.report.report,unchanged?'local review fix':'supplement reviewed');
+               assert.equal(original.at(-1).key,'round-1/fix-supplement');
+             }
+           }
            await assert.rejects(inspect,/project_test_preparation_not_verified/);
            await assert.rejects(f.controls.begin(f.entry.id,prepared.operation,undefined,false,true),/formal_prepared_fix_required/);
          }finally{endedPid.mock.restore();}
@@ -4741,7 +4632,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        assert.deepEqual(restored.result.repairScope.selected,['impact:fixed']);
        assert.equal(restored.result.repairScope.withheld.length,split?51:2);
        if(split)assert.equal(restored.result.synthesis.assessments.length,52);
-       assert.equal(fixes.length,1);
+       assert.equal(fixes.length,followup?2:1);
+       if(followup)assert.equal(fixes[1].proof.native.sessionId,fixes[0].proof.native.sessionId);
        assert.equal(fixes[0].proof.native.sessionId,restored.fullStages[0].proof.native.sessionId);
        assert.equal(restored.result.fix.tested.passed,true);
        assert.equal(restored.result.fix.actualPublished,false);
