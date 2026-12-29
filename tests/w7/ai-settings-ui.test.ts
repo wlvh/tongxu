@@ -120,6 +120,22 @@ test('the settings report resumes a persisted observation and compares the actua
   assert.deepEqual(requests[1],['/api/ai-settings/workflow/check',{requestId:'explicit-new-observation',mode:pending.mode}]);
   assert.match(get('report-body').textContent,new RegExp(Y));
   assert.equal(button('启用这个固定版本'),undefined);
+  const show=async(value:object)=>{
+    context.api=async()=>value;await context.openSource();return get('report-body').textContent as string;
+  };
+  const installed={...compared,activeRevision:X,adopted:{...compared.adopted,revision:X},
+    check:{...compared.check,activeRevision:X},
+    comparison:{...compared.comparison,active:{revision:X,packageSha256:digest},changes:[]}};
+  const current=await show(installed);
+  assert.match(current,/安装提交 current-install[\s\S]*正式审核 current-review[\s\S]*验证报告 current-test/);
+  assert.doesNotMatch(current,/仍待候选安装依据|候选安装依据待核/);
+  assert.equal(button('启用这个固定版本'),undefined);
+  assert.match(await show({...installed,adopted:{revision:X,evidence:null}}),/当前采用版本的安装和验证依据待核/);
+  assert.match(await show({...installed,adopted:{revision:X,evidence:{runtimeHead:'only-install'}}}),/当前采用版本的安装和验证依据待核/);
+  assert.match(await show({...compared,installationEvidence:null}),/候选安装依据待核/);
+  assert.match(await show({...compared,installationEvidence:compared.adopted.evidence}),/已查到候选安装依据/);
+  assert.match(await show({...installed,check:{...installed.check,selectedRevision:Y}}),/检查版本与当前采用版本不同/);
+  assert.equal(requests.length,2);
 });
 
 test('formal PR peer preview distinguishes an explicit emergency choice from the inherited Kimi seat',async()=>{

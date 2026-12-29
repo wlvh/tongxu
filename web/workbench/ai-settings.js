@@ -98,17 +98,23 @@ function workflowInstallationDetails(evidence){
     '正式审核 '+evidence.operation,'验证报告 '+evidence.testReport].join('\n');
 }
 const workflowSourceKinds={documentation:'流程说明',prompt:'提示',role_index:'角色装配索引',host_preparation:'旧宿主准备提示'};
-function workflowComparisonDetails(comparison,installationEvidence){
+function workflowProofPresent(proof){
+  return !!(proof?.runtimeHead&&proof.operation&&proof.testReport);
+}
+function workflowComparisonDetails(comparison,installationEvidence,activeRevision,adopted){
   if(!comparison)return '';
   if(comparison.status==='unavailable')return '\n\n来源比较待核 · '+(comparison.side==='active'?'当前版':'候选版')+' · '+
     (workflowCheckReasons[comparison.reason]||comparison.reason);
   const {active,candidate,changes,roles,contract}=comparison;
+  const installation=candidate.revision===activeRevision&&adopted?.revision===activeRevision
+    ?(workflowProofPresent(adopted.evidence)?'此版本已采用，安装和验证依据见上方记录。':'当前采用版本的安装和验证依据待核。')
+    :workflowProofPresent(installationEvidence)?'已查到候选安装依据。影响以其配套验证和原审查为准。':'适配与验证仍待候选安装依据确认。';
   const control=contract==='changed_contract'
     ?'从旧版分开的准备与实施切换到已登记的 '+candidate.executionContract+'；须核对连续实施、审查和受测组合控制。'
     :'两包声明 '+candidate.executionContract+'。流程说明与提示的变化仍须按受影响入口核对相应控制。';
   return '\n\n当前版与候选版比较\n当前 '+active.revision+' · '+(active.packageSha256||'旧版实际基础提示和准备指令')+
     '\n候选 '+candidate.revision+' · '+candidate.packageSha256+
-    '\n\n执行控制 · '+control+'\n'+(installationEvidence?'已查到候选安装依据。影响以其配套验证和原审查为准。':'适配与验证仍待候选安装依据确认。')+
+    '\n\n执行控制 · '+control+'\n'+installation+
     '\n\n来源变化\n'+(changes.map(change=>(workflowSourceKinds[change.kind]||change.kind)+' · '+change.path).join('\n')||'源文件字节一致。')+
     '\n\n受影响的提示、入口和场景\n'+(roles.map(role=>role.use+' · '+role.scenarios.join('、')+(role.controls?' · '+role.controls:'')+'\n  当前 '+
       (role.before?role.before.parts.join(' → '):'无已核对的同用途装配')+'\n  候选 '+role.after.parts.join(' → ')).join('\n')||'有序提示装配一致。');
@@ -159,11 +165,13 @@ async function openCodingWorkflowSource(requestId,error){
     const checked=check?'已选定 '+check.selectedRevision+'\n本次观察到的上游 main '+check.observedMain+'\n'+(workflowCheckReasons[check.reason]||check.reason)+'\n\n':'';
     const pending=pendingChecks.filter(row=>row.requestId!==check?.requestId).map(row=>'原检查 '+row.requestId+' · 固定 '+row.selectedRevision+
       '\n上游观察 '+row.observedMain+' · '+(workflowCheckReasons[row.reason]||row.reason)+'\n\n').join('');
-    const adoption=adopted?'新建工作采用 '+adopted.revision+'。\n'+workflowInstallationDetails(adopted.evidence):
+    const adoption=adopted?'新建工作采用 '+adopted.revision+'。\n'+(workflowProofPresent(adopted.evidence)?workflowInstallationDetails(adopted.evidence):'当前采用版本的安装和验证依据待核。'):
       identity?'候选来源可读，等待采用。':check||pending?'已保留选定的候选，等待核对。':'当前使用旧版来源。';
-    const preview=installationEvidence?'\n\n候选安装依据\n'+workflowInstallationDetails(installationEvidence):
+    const difference=check?.selectedRevision&&adopted?.revision===activeRevision&&check.selectedRevision!==activeRevision
+      ?'检查版本与当前采用版本不同。\n':'';
+    const preview=identity&&identity.revision===activeRevision&&adopted?.revision===activeRevision?'':workflowProofPresent(installationEvidence)?'\n\n候选安装依据\n'+workflowInstallationDetails(installationEvidence):
       installationEvidence===null?'\n候选安装依据待核。':'';
-    $('report-body').textContent=checked+pending+adoption+preview+workflowComparisonDetails(comparison,installationEvidence)+
+    $('report-body').textContent=checked+pending+difference+adoption+preview+workflowComparisonDetails(comparison,installationEvidence,activeRevision,adopted)+
       (identity?'\n\n候选源包 SHA-256 '+identity.packageSha256+'\n\n'+manifest.map(({use,promptPaths})=>use+'\n'+promptPaths.map(path=>'  '+path).join('\n')).join('\n\n')+'\n\n工程负责人候选提示原文\n\n'+assembly.system:'');
     if(comparison?.changes?.length){
       document.querySelector('#report-original summary').textContent='查看发生变化的原文';
