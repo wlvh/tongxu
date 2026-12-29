@@ -161,3 +161,33 @@ test('explicit native close requires both the original process group and a clean
   assert.equal(f.q.status().claims.length,0);
   assert.equal(await f.count(),1);
 });
+
+test('native reception returns exactly the designated integration member and the original repair is idempotent',
+ {skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+ const {memberInputFixture}=await import('../integration-member/repair-fixture.js');
+ const {runQueueRepair}=await import('../../src/queue-repair.js');
+ const {raw}=await import('../integration/fixture.js');
+ const f=await memberInputFixture(t,'project',true,false,true);
+ const parent=f.original.receiver;
+ assert.equal(parent.judgment.verdict,'RETURN_FOR_WORK');
+ assert.ok(!parent.blobs['completed.json']);
+ assert.ok(parent.judgment.consumedIntegration);
+ const selection=f.association,returns=f.q.integrationMemberReturns();
+ for(const bad of [{...selection,member:{...selection.member,index:1}},
+    {...selection,reception:{...selection.reception,finalSha256:'0'.repeat(64)}},{...selection,findingIndexes:[1]}])
+   assert.throws(()=>returns.record(raw(bad)));
+ const x=await f.prepareRepair(),before=await f.authorState(),result=await runQueueRepair(x.planPath);
+ assert.equal(result.repairStatus,'completed');
+ const repair=f.q.status().operations.find((o:any)=>o.id===x.memberOperation).result.repair;
+ assert.equal(repair.sourceReceptionOperation,f.parent.operation);
+ assert.equal(repair.memberReturnSha256,x.memberReturn.sourceSha256);
+ assert.equal(repair.result.sourceCandidate.H,f.A);
+ const prompt=await readFile(join(x.request.executionRoot,'operation/attempt-1/fact-and-repair/stdin.ndjson'),'utf8');
+ assert.ok(prompt.includes(parent.judgment.report)&&prompt.includes(x.memberReturn.sourceSha256)&&prompt.includes(x.C));
+ assert.match(await readFile(join(x.request.executionRoot,'workspace/src/normalize.mjs'),'utf8'),/Untitled/);
+ const trace=await readFile(x.model.trace);
+ assert.equal((await runQueueRepair(x.planPath)).duplicate,true);
+ assert.deepEqual(await readFile(x.model.trace),trace);
+ assert.deepEqual(await f.authorState(),before);
+ assert.deepEqual(f.q.receiverState(f.parent.operation).receiver.judgment,parent.judgment);
+});

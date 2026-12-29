@@ -114,16 +114,72 @@ async function validateMounts(o: Options) {
   }
 }
 
+// An interrupted probe or an unobserved create must never be retried here.
+// Only the two completed, read-only calls before connection.json are eligible.
+const observationMarker='observation-continuation.json';
+// Both candidate preparation and a returned repair can stop before
+// Docker creates anything. Only these two reads prove this boundary.
+export function failedObservationPair<T extends {argv:string[];startedAt:string;finishedAt:string;exit:number}>(
+  rows:T[],endpoint:string,settings:string,image:string){
+  const fail=():never=>{throw Error('docker_failed_observation_unverified');};
+  if(rows.length!==2||rows.some(r=>!Number.isSafeInteger(r.exit)||r.exit<0||r.exit>255||
+     typeof r.startedAt!=='string'||typeof r.finishedAt!=='string'||!Number.isFinite(Date.parse(r.startedAt))||
+     !Number.isFinite(Date.parse(r.finishedAt))||Date.parse(r.startedAt)>Date.parse(r.finishedAt)))fail();
+  const find=(args:string[])=>rows.find(r=>canonical(r.argv)===canonical(['--host',endpoint,'--config',settings,...args]))??fail();
+  const info=find(['info','--format','{{json .}}']),inspection=find(['image','inspect',image]);
+  if(!info.exit&&!inspection.exit||Date.parse(inspection.startedAt)<Date.parse(info.finishedAt))fail();
+  return {info,image:inspection};
+}
+async function checkedObservation(config:DockerConfig,directory:string,reference:string,client:ExternalExecutable,claimed=false){
+  const fail=():never=>{throw new Error('docker_failed_observation_unverified');};
+  const settings=join(directory,'client-config');
+  await privateDirectory(directory,false);
+  await privateDirectory(settings,false);
+  const names=(await readdir(directory)).sort();
+  const calls=names.filter(n=>/^call-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/.test(n));
+  if(!imagePattern.test(reference)||imagePattern.test(config.image)&&reference!==config.image||
+     calls.length!==2||canonical(names)!==canonical([...calls,'client-config',...(claimed?[observationMarker]:[])].sort())||
+     (await readdir(settings)).length)fail();
+  const observed=await Promise.all(calls.map(async name=>{
+    const raw=await regular(join(directory,name)),entry=JSON.parse(raw.toString());
+    const {argv,startedAt,finishedAt,exit,stdout,stderr}=entry;
+    if(typeof stdout!=='string'||typeof stderr!=='string'||
+       !raw.equals(Buffer.from(JSON.stringify({argv,executableSelection:client,startedAt,finishedAt,exit,stdout,stderr},null,2)+'\n')))fail();
+    return {argv,startedAt,finishedAt,exit,name,sha256:hash(raw)};
+  }));
+  const {info,image}=failedObservationPair(observed,config.endpoint,settings,reference);
+  return hash(canonical({config,reference,info,image}));
+}
+export async function failedDockerObservation(value:unknown,directory:string,expectedImage?:string):Promise<string>{
+  const config=parseDockerConfig(value);
+  return checkedObservation(config,directory,expectedImage??config.image,selectExternalExecutable(config.client));
+}
+
 export class DockerRuntime {
   constructor(readonly connection: Connection, readonly settings: string) {}
   static async observe(value: unknown, directory: string,expectedImage?:string): Promise<DockerRuntime> {
+    return DockerRuntime.observeConnection(value,directory,expectedImage);
+  }
+  private static async observeConnection(value:unknown,directory:string,expectedImage?:string,priorObservation?:string){
     const config = parseDockerConfig(value),clientSelection=selectExternalExecutable(config.client),resolvedClient=clientSelection.realpath;
     if(expectedImage!==undefined&&(!imagePattern.test(expectedImage)||imagePattern.test(config.image)&&config.image!==expectedImage))
       throw new Error('docker_reviewed_image_changed');
     const client = await lstat(resolvedClient), socket = await lstat(config.endpoint.slice(7));
     if (!client.isFile() || !(client.mode & 0o111) || !socket.isSocket() || await realpath(config.endpoint.slice(7)) !== config.endpoint.slice(7)) throw new Error('invalid_local_docker_connection');
     const uid = process.getuid?.(), gid = process.getgid?.(); if (!uid || gid === undefined) throw new Error('docker_nonroot_controller_required');
-    await privateDirectory(directory, true); const settings = join(directory, 'client-config'); await mkdir(settings, { mode: 0o700 });
+    const settings=join(directory,'client-config');
+    if(priorObservation===undefined){
+      await privateDirectory(directory,true);
+      await mkdir(settings,{mode:0o700});
+    }else{
+      const verify=async(claimed=false)=>{
+        if(await checkedObservation(config,directory,expectedImage??config.image,clientSelection,claimed)!==priorObservation)
+          throw new Error('docker_failed_observation_changed');
+      };
+      await verify();
+      await writeFile(join(directory,observationMarker),canonical({priorObservation,controllerPid:process.pid}),{mode:0o600,flag:'wx'});
+      await verify(true);
+    }
     // The registered config remains part of the original capture. A previously
     // reviewed image is resolved by ID, even when its original tag has moved.
     const reference=expectedImage??config.image;
@@ -135,8 +191,8 @@ export class DockerRuntime {
     await atomic(directory, 'connection.json', connection);
     return new DockerRuntime(connection, settings);
   }
-  static async prepare(value: unknown, directory: string,startGate?:DockerStartGate): Promise<DockerRuntime> {
-    const runtime=await DockerRuntime.observe(value,directory,startGate?.expectedImage).catch(error=>{startGate?.observationFailed?.();throw error;});
+  static async prepare(value: unknown, directory: string,startGate?:DockerStartGate,priorObservation?:string): Promise<DockerRuntime> {
+    const runtime=await DockerRuntime.observeConnection(value,directory,startGate?.expectedImage,priorObservation).catch(error=>{startGate?.observationFailed?.();throw error;});
     const {config,uid}=runtime.connection;
     const probe = `const fs=require('node:fs'),cp=require('node:child_process');const lines=new Map(fs.readFileSync('/proc/self/status','utf8').split(String.fromCharCode(10)).map(l=>{const i=l.indexOf(':');return [l.slice(0,i),l.slice(i+1).trim()]}));console.log(JSON.stringify({node:process.version,sqliteTransactions:(()=>{const d=new(require('node:sqlite').DatabaseSync)(':memory:');try{d.exec('BEGIN');return d.isTransaction===true;}finally{d.close();}})(),git:cp.execFileSync('/usr/bin/git',['--version'],{encoding:'utf8'}).trim(),uid:process.getuid(),seccomp:lines.get('Seccomp')==='2',noNewPrivileges:lines.get('NoNewPrivs')==='1',capabilitiesEmpty:/^0+$/.test(lines.get('CapEff'))}));`;
     const r = await runtime.run({ directory: join(directory, 'probe'), argv: [config.node, '-e', probe], timeoutMs: 10_000, maxBytes: 16_384,startGate });

@@ -1,3 +1,4 @@
+import {githubReadRetry} from './github-read-retry.js';
 import { execFile } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
@@ -86,10 +87,10 @@ export async function readOwnerSource(profile:AuthorityProfile,proposalSha256:st
   catch(error){
     if(!(error instanceof OwnerSourceTransportFailure)||!retryDirectory)throw error;
     await delay(1000);
-    return readOwnerSourceOnce(profile,proposalSha256,commentId,await retryDirectory());
+    return readOwnerSourceOnce(profile,proposalSha256,commentId,await retryDirectory(),true);
   }
 }
-async function readOwnerSourceOnce(profile:AuthorityProfile,proposalSha256:string,commentId:number,evidenceDirectory:string):Promise<OwnerObservation> {
+async function readOwnerSourceOnce(profile:AuthorityProfile,proposalSha256:string,commentId:number,evidenceDirectory:string,retry=false):Promise<OwnerObservation> {
   profile=parseAuthorityProfile(Buffer.from(canonical(profile)));
   if(!isAuthorityDigest(proposalSha256)||!Number.isSafeInteger(commentId)||commentId<=0)throw new Error('github_owner_read_identity_invalid');
   if(!isAbsolute(evidenceDirectory))throw new Error('owner_evidence_directory_must_be_absolute');
@@ -98,27 +99,44 @@ async function readOwnerSourceOnce(profile:AuthorityProfile,proposalSha256:strin
   const profileSha256=hash(canonical(profile));
   await writeFile(join(evidenceDirectory,'profile.json'),canonical(profile),{flag:'wx',mode:0o600});
   await writeFile(join(evidenceDirectory,'executable.json'),canonical(selected),{flag:'wx',mode:0o600});
+  const env=retry&&profile.executionKind==='github'?githubReadRetry(process.env):undefined;
   const run=async(name:string,args:string[])=>{
     // Resolve/hash again at each boundary; the executable is trusted operator
     // configuration, not a role-provided command or a path copied from a report.
     assertGhExecutableUnchanged(selected);
-    await writeFile(join(evidenceDirectory,name+'-request.json'),JSON.stringify({executable:binary,executableSelection:selected,args,startedAt:new Date().toISOString(),readOnly:true}),{flag:'wx',mode:0o600});
+    await writeFile(join(evidenceDirectory,name+'-request.json'),JSON.stringify({executable:binary,executableSelection:selected,args,startedAt:new Date().toISOString(),readOnly:true,...(env?{retryDirect:true}:{})}),{flag:'wx',mode:0o600});
     let stdout=Buffer.alloc(0),stderr=Buffer.alloc(0),exit:unknown=0,signal:unknown=null;
-    try{const r=await exec(binary,args,{timeout:30000,maxBuffer:4*1024*1024,encoding:'buffer',cwd:evidenceDirectory});stdout=r.stdout;stderr=r.stderr;}
-    catch(e:any){stdout=Buffer.from(e.stdout??'');stderr=Buffer.from(e.stderr??'');exit=e.code??null;signal=e.signal??null;}
+    const started=performance.now(),timeout=30000;let timedOut=false;
+    try{const r=await exec(binary,args,{env,timeout,maxBuffer:4*1024*1024,encoding:'buffer',cwd:evidenceDirectory});stdout=r.stdout;stderr=r.stderr;}
+    catch(e:any){stdout=Buffer.from(e.stdout??'');stderr=Buffer.from(e.stderr??'');exit=e.code??null;signal=e.signal??null;
+      // A CLI may handle SIGTERM by exiting 1. Require the actual timer
+      // and a kill initiated by this process, not just the exit value.
+      timedOut=e.killed===true&&performance.now()-started>=timeout-1&&
+        (exit===null&&signal==='SIGTERM'||exit===1&&signal===null);
+    }
     await writeFile(join(evidenceDirectory,name+'-stdout.json'),stdout,{flag:'wx',mode:0o600});
     await writeFile(join(evidenceDirectory,name+'-stderr.txt'),stderr,{flag:'wx',mode:0o600});
     await writeFile(join(evidenceDirectory,name+'-exit.json'),JSON.stringify({exit,signal,finishedAt:new Date().toISOString()}),{flag:'wx',mode:0o600});
     if(exit!==0||signal){
+      // Only a timed-out metadata read with no reply is eligible for
+      // transport retry. A signal by itself proves nothing about the source.
+      if(timedOut&&!stdout.length&&!stderr.length)throw new OwnerSourceTransportFailure();
       const diagnostic=stderr.toString().trim();
       const requestTarget=name==='comment-editor'?'Post "https://api.github.com/graphql"':
         `Get "https://api.github.com/repos/${profile.repository}/issues/comments/${commentId}"`;
       // A stack trace or a response quoting a transport error is not proof
       // that the fixed read itself failed in transit.
-      if(exit===1&&!signal&&!stdout.length&&[
-        requestTarget+': EOF',requestTarget+': net/http: TLS handshake timeout',
-        'net/http: TLS handshake timeout','unexpected end of JSON input'
-      ].includes(diagnostic))
+      // Only an unconnected or interrupted local route can be retried
+      // here. Match the entire error and the exact fixed GitHub target.
+      const detail=diagnostic.startsWith(requestTarget+': ')?diagnostic.slice(requestTarget.length+2):'';
+      const localTransport=/^socks connect tcp (127[.]0[.]0[.]1:[1-9][0-9]{0,4})->api[.]github[.]com:443: read tcp 127[.]0[.]0[.]1:[1-9][0-9]{0,4}->\1: read: connection reset by peer$/.test(detail)||
+        /^proxyconnect tcp: dial tcp 127[.]0[.]0[.]1:[1-9][0-9]{0,4}: connect: connection refused$/.test(detail);
+      const dialTimeout=/^dial tcp (?:[0-9]{1,3}[.]){3}[0-9]{1,3}:443: i[/]o timeout$/.test(detail);
+      if(exit===1&&!signal&&!stdout.length&&(localTransport||dialTimeout||[
+        requestTarget+': EOF',requestTarget+': unexpected EOF',requestTarget+': net/http: TLS handshake timeout',
+        'net/http: TLS handshake timeout','unexpected end of JSON input',
+        'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com'
+      ].includes(diagnostic)))
         throw new OwnerSourceTransportFailure();
       throw new Error('owner_original_source_unavailable');
     }

@@ -53,7 +53,7 @@ type Row=Record<string,any>;
 type Source={id:string;store:string;item:string;formalPR?:FormalPRIdentity};
 export type PublishedHandoffLocation={store:string;entry:string};
 export type FormalWorkbenchProject={account:number;repository:number;fullName:string};
-export type FormalEntry={id:string;source:string;root:string;objects:string;config:{path:string;sha256:string};issue:{number:number;bodySha256:string;adjudication:string};requiredPaths:string[];contextPaths:string[];repair:Pick<ProjectRequest,'allowedPaths'|'materialPaths'|'protectedPaths'|'contract'|'testPlan'|'testPlanSha256'|'generatedDirectories'|'demonstrationFixture'>;authorization:FormalFrozenRequest['authorization'];budgets:FormalFrozenRequest['budgets'];workflowContract?:'coding-loop-v2';workflowRevision?:string};
+export type FormalEntry={reviewEvidence?:import('./formal-review-material.js').ReviewEvidence;id:string;source:string;root:string;objects:string;config:{path:string;sha256:string};issue:{number:number;bodySha256:string;adjudication:string};requiredPaths:string[];contextPaths:string[];repair:Pick<ProjectRequest,'allowedPaths'|'materialPaths'|'protectedPaths'|'contract'|'testPlan'|'testPlanSha256'|'generatedDirectories'|'demonstrationFixture'>;authorization:FormalFrozenRequest['authorization'];budgets:FormalFrozenRequest['budgets'];workflowContract?:'coding-loop-v2';workflowRevision?:string};
 export type FormalSource={candidate:{repository:string;pr:number;H:string;B:string;target:string};issue:{number:number;body:string;url:string};evidence:unknown;
   observation?:EventSourceObservation;observedIssue?:FormalSource['issue']};
 export type FormalSourceReader=(entry:FormalEntry,source:Source)=>Promise<FormalSource>;
@@ -151,7 +151,7 @@ export class FormalReviewControls{
  }
  static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,read:FormalSourceReader=readSource,verify:()=>Promise<void>=async()=>{},workbenchProject?:FormalWorkbenchProject,readPreferences?:()=>AIPreferenceSnapshot,readWorkInbox?:ReadRepairInbox,verifyCombination?:VerifyCombination,recoverCombination?:RecoverCombination,projectWork?:FixedDeliveryFile){
   const bytes=await regular(path,128*1024),p=JSON.parse(bytes.toString());if(hash(bytes)!==sha256||!exactKeys(p,['schemaVersion','kind','entries'])||p.schemaVersion!==1||p.kind!=='tongxu-formal-review-catalog'||!Array.isArray(p.entries)||p.entries.length>8)throw new Error('formal_catalog_invalid');
-  const entries:Array<{entry:FormalEntry;source:Source}>=[];for(const e of p.entries as FormalEntry[]){if(selected&&!selected.has(e.source))continue;const source=sources.find(s=>s.id===e.source);if(!source||!exactKeys(e,['id','source','root','objects','config','issue','requiredPaths','contextPaths','repair','authorization','budgets',...(e.workflowContract!==undefined?['workflowContract']:[]),...(e.workflowRevision!==undefined?['workflowRevision']:[])])||e.workflowContract!==undefined&&e.workflowContract!=='coding-loop-v2'||e.workflowRevision!==undefined&&(e.workflowContract!=='coding-loop-v2'||!(/^[a-f0-9]{40}$/).test(e.workflowRevision))||!messageId(e.id)||![e.root,e.objects,e.config?.path,e.repair?.testPlan].every(p=>typeof p==='string'&&resolve(p)===p)||!exactKeys(e.config,['path','sha256'])||!isAuthorityDigest(e.config.sha256)||!exactKeys(e.issue,['number','bodySha256','adjudication'])||!Number.isSafeInteger(e.issue.number)||e.issue.number<1||!isAuthorityDigest(e.issue.bodySha256)||!e.issue.adjudication?.trim()||!paths(e.requiredPaths,32)||!paths(e.contextPaths,64)||!exactKeys(e.repair,['allowedPaths','materialPaths','protectedPaths','contract','testPlan','testPlanSha256','generatedDirectories','demonstrationFixture'])||!paths(e.repair.allowedPaths,32)||!paths(e.repair.materialPaths,64)||!paths(e.repair.protectedPaths,128)||!paths(e.repair.generatedDirectories,16)||!isAuthorityDigest(e.repair.testPlanSha256)||typeof e.repair.demonstrationFixture!=='boolean'||!e.repair.contract?.trim()||!exactKeys(e.authorization,['receive','implement','test'])||!Object.values(e.authorization).every(isAuthorityDigest)||!Array.isArray(e.budgets)||e.budgets.length>16||e.budgets.some(b=>!exactKeys(b,['phase','ledgerId','resourceRef','unit','quantity'])||!['analysis','fix','candidate'].includes(b.phase)||!Number.isSafeInteger(b.quantity)||b.quantity<1))throw new Error('formal_entry_invalid');entries.push({entry:e,source});}
+  const entries:Array<{entry:FormalEntry;source:Source}>=[];for(const e of p.entries as FormalEntry[]){if(selected&&!selected.has(e.source))continue;const source=sources.find(s=>s.id===e.source);if(!source||!exactKeys(e,['id','source','root','objects','config','issue','requiredPaths','contextPaths','repair','authorization','budgets',...(e.reviewEvidence!==undefined?['reviewEvidence']:[]),...(e.workflowContract!==undefined?['workflowContract']:[]),...(e.workflowRevision!==undefined?['workflowRevision']:[])])||e.reviewEvidence!==undefined&&(!exactKeys(e.reviewEvidence,['path','sha256'])||!isAuthorityDigest(e.reviewEvidence.sha256)||typeof e.reviewEvidence.path!=='string'||resolve(e.reviewEvidence.path)!==e.reviewEvidence.path)||e.workflowContract!==undefined&&e.workflowContract!=='coding-loop-v2'||e.workflowRevision!==undefined&&(e.workflowContract!=='coding-loop-v2'||!(/^[a-f0-9]{40}$/).test(e.workflowRevision))||!messageId(e.id)||![e.root,e.objects,e.config?.path,e.repair?.testPlan].every(p=>typeof p==='string'&&resolve(p)===p)||!exactKeys(e.config,['path','sha256'])||!isAuthorityDigest(e.config.sha256)||!exactKeys(e.issue,['number','bodySha256','adjudication'])||!Number.isSafeInteger(e.issue.number)||e.issue.number<1||!isAuthorityDigest(e.issue.bodySha256)||!e.issue.adjudication?.trim()||!paths(e.requiredPaths,32)||!paths(e.contextPaths,64)||!exactKeys(e.repair,['allowedPaths','materialPaths','protectedPaths','contract','testPlan','testPlanSha256','generatedDirectories','demonstrationFixture'])||!paths(e.repair.allowedPaths,32)||!paths(e.repair.materialPaths,64)||!paths(e.repair.protectedPaths,128)||!paths(e.repair.generatedDirectories,16)||!isAuthorityDigest(e.repair.testPlanSha256)||typeof e.repair.demonstrationFixture!=='boolean'||!e.repair.contract?.trim()||!exactKeys(e.authorization,['receive','implement','test'])||!Object.values(e.authorization).every(isAuthorityDigest)||!Array.isArray(e.budgets)||e.budgets.length>16||e.budgets.some(b=>!exactKeys(b,['phase','ledgerId','resourceRef','unit','quantity'])||!['analysis','fix','candidate'].includes(b.phase)||!Number.isSafeInteger(b.quantity)||b.quantity<1))throw new Error('formal_entry_invalid');entries.push({entry:e,source});}
   if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('formal_duplicate_entry');return new FormalReviewControls(path,sha256,entries,sources,read,verify,workbenchProject,readPreferences,readWorkInbox,verifyCombination,recoverCombination,projectWork);
  }
  private async read(entry:FormalEntry,source:Source):Promise<FormalSource>{
@@ -1164,7 +1164,7 @@ export class FormalReviewControls{
     if(coverage&&Buffer.byteLength(canonical(coverage))<=128*1024)sourceEvidence={...(sourceEvidence as Row),compositionCoverage:coverage};
    }
    const policies={reviewer:(await regular(config.prompts.reviewer)).toString(),fact:(await regular(config.prompts.fact)).toString(),impact:(await regular(config.prompts.impact)).toString()},prompts=await assemblePromptSet(policies,{reviewer:'reviewer',fact:'verifier_fact',impact:'verifier_impact'}),objects=fixed?.workspace??entry.objects;
-   const material=await formalReviewMaterial({objects,candidate,issue:live.issue,adoptedScope,requiredPaths:entry.requiredPaths,
+   const material=await formalReviewMaterial({objects,candidate,issue:live.issue,adoptedScope,reviewEvidence:entry.reviewEvidence,requiredPaths:entry.requiredPaths,
      contextPaths:[...new Set([...entry.contextPaths,...entry.repair.materialPaths])],
      ...(integration?{originalBase:projectCombination.source.H0}:{}),
      sourceEvidence:criteria?{...(sourceEvidence as Row),...(projectCombination?.criteria?{projectWorkCriteria:criteria}:{combinationCriteria:criteria})}:sourceEvidence});
@@ -1234,7 +1234,7 @@ export class FormalReviewControls{
      (aiSelections?.verifier_impact?.tool==='kimi'||peerMode&&projectFiles))?{nativePeerWorkspace:true as const,...(agy?{agyResponseHeader:2 as const,agyLocalEvidence:true as const}:{})}:{};
    // Only newly registered operations opt in. Old plans and their original
    // inputs must remain byte-for-byte reproducible on resume.
-   const reviewPolicy=workflowReview?{stagedAcceptance:true as const,focusedVerification:true as const}:{};
+   const reviewPolicy=workflowReview?{stagedAcceptance:true as const,focusedVerification:true as const,carryAgreedGaps:true as const}:{};
    const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary,...reviewPolicy}));
    const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary,...reviewPolicy};
    if(projectWorkTest&&published&&!historicalWorkRevalidation)await verifiedFormalWorkTests(projectWorkTest,projectWorkVerification,candidate.H,adoptedSupplements,fixed.workspace,published.request.project);
@@ -1259,21 +1259,24 @@ export class FormalReviewControls{
    return {operation,sha256,decision};
   });
  }
- async begin(id:string,operation:string,admit?:(request:FormalFrozenRequest)=>void,verifiedRepair=false,resumePreparedTest=false){
+ async begin(id:string,operation:string,admit?:(request:FormalFrozenRequest)=>void,verifiedRepair=false,resumePreparedTest=false,retryUnsent=false){
   const {source}=this.entry(id),q=await QueueStore.open(source.store);let state:Row;
   try{
    state=q.formalReviews().state(operation);
    if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
    const settling=state.canCheckEndedFix||state.canCloseExpiredDual||state.canCloseUnsentPeer||state.canCloseSourceInterruptedReview||state.canCheckInterruptedReview||state.canCheckRefusedReview||
      !state.terminal&&['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_primary_response_format_invalid','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(state.captureGap?.reason);
+   if(retryUnsent&&(verifiedRepair||resumePreparedTest||state.stopped||state.terminal||!state.canCheckUnstarted||
+      !state.canCheckInterruptedReview||state.stages.length!==1||state.stages[0].dispatched||this.hosts.has(operation)))
+     throw Error('formal_original_sent_or_unknown_no_resend');
    if(resumePreparedTest&&(!state.canResumePreparedTest||verifiedRepair))throw new Error('formal_prepared_fix_required');
    if(verifiedRepair&&!state.canOpenVerifiedRepair)throw new Error('formal_repair_original_not_available');
    if((state.terminal&&!verifiedRepair||state.stopped||['native_model_cyber_policy_refused','native_model_refused'].includes(state.detail?.reason))&&!settling)return this.public(state,q);
-   if(!settling||resumePreparedTest)admit?.(state.request);
+   if(!settling||resumePreparedTest||retryUnsent)admit?.(state.request);
   }finally{q.close();}
   if(this.active.has(operation))return {...this.public(state),duplicate:true};
   if(!this.accepting)throw new Error('formal_controller_closing');
-  const run=this.execute(id,operation,verifiedRepair,resumePreparedTest);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));
+  const run=this.execute(id,operation,verifiedRepair,resumePreparedTest,retryUnsent);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));
   return {...this.public(state),controllerActive:true};
  }
  private async whileCheckingSource<T>(host:QueueFormalRoundHost,source:Source,run:()=>Promise<T>):Promise<T>{
@@ -1476,7 +1479,7 @@ export class FormalReviewControls{
      return this.public(await this.makeHost(q,operation,state,entry,source).replaceEndedDual());
    });}finally{q.close();}
  }
- private async execute(id:string,operation:string,verifiedRepair=false,resumePreparedTest=false){
+ private async execute(id:string,operation:string,verifiedRepair=false,resumePreparedTest=false,retryUnsent=false){
   const {entry,source}=this.entry(id);
   const q=this.hosts.get(operation)?.q??await QueueStore.open(source.store);
   try{
@@ -1495,7 +1498,7 @@ export class FormalReviewControls{
      return await this.makeHost(q,operation,state,entry,source).settleEndedFix();
     if((state.canCloseExpiredDual||state.canCloseUnsentPeer||state.canCloseSourceInterruptedReview)&&!this.hosts.get(operation)?.ownsDual())
      return await this.makeHost(q,operation,state,entry,source).closeEndedInitialReview();
-    if((state.canCheckInterruptedReview||state.canCheckRefusedReview)&&!this.hosts.get(operation)?.ownsDual()){
+    if(!retryUnsent&&(state.canCheckInterruptedReview||state.canCheckRefusedReview)&&!this.hosts.get(operation)?.ownsDual()){
      try{return await this.makeHost(q,operation,state,entry,source).settleEndedNativeReview();}
      catch(error){throw new Error(state.canCheckRefusedReview?'formal_original_refused_review_unverified':
        'formal_original_interrupted_review_unverified',{cause:error});}
@@ -1521,6 +1524,7 @@ export class FormalReviewControls{
     try{
      const currentHost=host;
      return await this.whileCheckingSource(currentHost,source,async()=>{
+      if(retryUnsent)await currentHost.retainUnsentPrimary();
       if(state.request.historicalWorkRevalidation&&!state.request.historicalWorkTestSource&&!await currentHost.revalidateHistoricalWork())
         return currentHost.finish({status:'needs_evidence',candidate:state.request.candidate,reason:'formal_fixed_project_work_tests_failed'});
       return state.request.workflowReview?runDualFormalReviewRound(currentHost,state.request.workflowReview,this.readWorkInbox):runFormalReviewRound(currentHost);

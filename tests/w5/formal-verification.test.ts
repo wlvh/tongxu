@@ -163,3 +163,41 @@ test('a citation from any earlier round or either seat cannot reopen a settled I
     else assert.throws(check,/complete_batch/);
   }
 });
+
+test('agreed gaps still block and both protocol readers reject a duplicate supplement or a recycled citation',async()=>{
+ const {validateVerificationPart}=await import('../../src/formal-verification.js');
+ const batch=findings(43,2),initial=verificationRound(batch,true,undefined,undefined,true);
+ const decide=(id:string)=>judgment(id);
+ const second=(id:string)=>['correctness:F2','correctness:F41'].includes(id)?judgment(id,'refuted'):decide(id);
+ const pair=completed(initial,replies(initial,decide),replies(initial,second));
+ const plan=verificationRound(batch,true,pair,undefined,true);
+ assert.deepEqual(plan.requests.map(r=>r.batch.findings.length),[1,1]);
+ for(const lane of ['fact','impact'] as const){
+  const [p,q]=plan.requests,[a,b]=replies(plan,decide);
+  const gap='coverage:G0';
+  a!.assessments.push(judgment(gap,'refuted',' original '));
+  const test=(page:typeof p,value:FormalVerification,prior:FormalVerification[])=>{
+    const wire=page!.context(lane,prior);
+    assert.ok("verificationFocus" in wire);
+    for(const check of [()=>page!.validate(lane,value,prior),
+      ()=>validateVerificationPart(value,page!.batch,wire.verificationFocus)])
+      assert.throws(check,/formal_complete_batch_verification_required/);
+  };
+  test(p,a!,[]);
+  a!.assessments.pop();a!.assessments.push(judgment(gap,'refuted','new measured result'));
+  p!.validate(lane,a!,[]);
+  b!.assessments.push(judgment(gap,'refuted','another new result'));
+  test(q,b!,[a!]);assert.throws(()=>plan.complete(lane,[a!,b!]));
+  b!.assessments.pop();
+  const full=plan.complete(lane,[a!,b!]).full;
+  assert.equal(full.assessments.find(x=>x.id===gap)?.decision,'refuted');
+  assert.deepEqual(verifiedRepairBasis(batch,full,full).unresolved,['coverage:G1']);
+ }
+ const agreed=completed(initial,replies(initial,decide),replies(initial,decide));
+ const exchange=verificationRound(batch,true,agreed,undefined,true);
+ assert.equal(exchange.requests.length,2);
+ assert.ok(exchange.requests.every(p=>p.context('impact').other&&p.context('fact').other&&!p.batch.findings.length));
+ const final=completed(exchange,replies(exchange,decide),replies(exchange,decide));
+ assert.equal(moreVerification(final,true),false);
+ assert.equal(verifiedRepairBasis(batch,final.fact.full,final.impact.full).unresolved.length,2);
+});

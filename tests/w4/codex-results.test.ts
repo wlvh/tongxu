@@ -7,7 +7,7 @@ import { mkdtemp, readFile, writeFile, lstat, rm, symlink, realpath } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { commandTerminals, localCommandRequest, importResult, parseCodexResult, prepareHandoff, validateBinding, RESULT_BYTES, type ResultBinding } from '../../src/codex-results.js';
+import { commandTerminals, formalEchoInputs, localCommandRequest, importResult, parseCodexResult, prepareHandoff, validateBinding, RESULT_BYTES, type ResultBinding } from '../../src/codex-results.js';
 import { hash } from '../../src/snapshot.js';
 
 // Reuse the complete offline scenarios for each retained exact schema. These are
@@ -88,6 +88,44 @@ test('only bound local history replies may exceed a MiB without becoming the res
   const {nativeResumeReplyId:_,...noResume}=b;
   assert.ok(parseCodexResult(encode([first,...singleFrames()]),noResume).gaps.includes('result_frame_limit'));
  }
+});
+
+if(version==='0.163.0-alpha.10.2')test('large formal prompt echoes match the registered text on the exact active turn only',()=>{
+ const b:ResultBinding={...binding(),protocol:'codex-app-server/thread-turn-v1',runtimeVersion:version,
+   candidate:{...binding().candidate,kind:'github-pr'},formalMaterialPaging:true,nativeResumeReplyId:9};
+ const ack={id:9,result:{thread:{...rootFrame().params.thread,ephemeral:false}}};
+ const prompt='核'.repeat(408000);
+ const request=(value:string)=>({method:'turn/start',params:{threadId:b.threadId,input:[{type:'text',text:value}]}});
+ const sent=[request('first'),request(prompt)],formalInputs=formalEchoInputs(sent);
+ const item={id:'echo',type:'userMessage',clientId:null,startedAtMs:10,completedAtMs:null,
+   content:[{type:'text',text:prompt,text_elements:[]}]};
+ const turn={threadId:b.threadId,turnId:b.turnIds[1]};
+ const start={method:'item/started',params:{...turn,startedAtMs:10,item},emittedAtMs:10};
+ const end={method:'item/completed',params:{...turn,completedAtMs:11,contentTokenCount:null,item:{...item,completedAtMs:11}},emittedAtMs:11};
+ const second=turnFrames('turn-two');
+ const wire=(...echoes:unknown[])=>[ack,...turnFrames('turn-one'),second[0],...echoes,...second.slice(1)];
+ const raw=encode(wire(start,end));
+ assert.equal(parseCodexResult(raw,b,[],{formalInputs}).status,'final_observed');
+ const initial={...b};delete initial.nativeResumeReplyId;
+ assert.equal(parseCodexResult(encode([rootFrame(),...wire(start,end).slice(1)]),initial,[],{
+   formalInputs:[{input:'first'},{input:prompt}]}).status,'final_observed');
+ for(const expected of [undefined,formalInputs.slice(1),formalInputs.slice().reverse(),[...formalInputs,{input:'another'}],
+   [{input:'first'},{input:prompt+'!'}],[{input:'first'},{input:prompt,threadId:'foreign'}],
+   formalEchoInputs([sent[0]!,{method:'turn/start',params:{threadId:b.threadId,input:[...request(prompt).params.input,...request('extra').params.input]}}])])
+   assert.ok(parseCodexResult(raw,b,[],{formalInputs:expected}).gaps.includes('result_frame_limit'));
+ const altered=(change:object)=>({...end,params:{...end.params,item:{...end.params.item,...change}}});
+ const shortened=wire(start,end).map(row=>JSON.parse(JSON.stringify(row).replace(prompt,'short')));
+ for(const rows of [wire(),shortened,wire(start),wire(end),wire(end,start),wire(start,start,end),wire(start,end,end),
+   wire(start,altered({id:'other'})),wire(start,altered({type:'agentMessage'})),wire(start,altered({other:prompt})),
+   wire(start,altered({content:[{type:'text',text:prompt+'!',text_elements:[]}]})),wire(start,{...end,id:33}),
+   wire(start,{...end,params:{...end.params,threadId:'child'}}),wire(start,{...end,params:{...end.params,turnId:'turn-one'}}),
+   wire(start,{...end,method:'other'}),[...wire(),start,end]])
+   assert.ok(parseCodexResult(encode(rows),b,[],{formalInputs}).gaps.includes('result_frame_limit'));
+ const padded=Buffer.from(encode(shortened).toString().replace('{"method":"item/started"', ' '.repeat(1024*1024)+'{"method":"item/started"'));
+ assert.ok(parseCodexResult(padded,b,[],{formalInputs:formalEchoInputs([request('first'),request('short')])}).gaps.includes('result_frame_limit'));
+ assert.ok(parseCodexResult(Buffer.concat([raw,Buffer.from(' '.repeat(1024*1024+1)+'\n')]),b,[],{formalInputs}).gaps.includes('result_frame_limit'));
+ const ordinary={...initial};delete ordinary.formalMaterialPaging;
+ assert.ok(parseCodexResult(encode([rootFrame(),...wire(start,end).slice(1)]),ordinary,[],{formalInputs}).gaps.includes('result_frame_limit'));
 });
 
 test('child-thread PASS, commentary, null/absent phase and RPC replies cannot become final', () => {

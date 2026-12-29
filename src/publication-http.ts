@@ -1,3 +1,4 @@
+import {githubReadRetry} from './github-read-retry.js';
 import { spawn } from 'node:child_process';
 import { writeFileSync, appendFileSync } from 'node:fs';
 import { readFile, lstat, realpath } from 'node:fs/promises';
@@ -69,6 +70,9 @@ export class PublicationHttp {
     if (method === 'POST' && [`${repo}/issues/${this.pr}/comments`, `${repo}/statuses/${this.H}`].includes(endpoint)) return;
     throw new Error('publication_endpoint_denied');
   }
+  // Keep the retry in the caller's existing bounded GET loop. Only an
+  // empty response can select the fallback, never a partial candidate.
+  private emptyRead?:string;
   async request(method: 'GET' | 'POST', endpoint: string, payload?: any, hooks?: DispatchHooks): Promise<HttpReply> {
     this.allowed(method, endpoint);
     if (method === 'POST' && (!hooks || !payload)) throw new Error('publication_dispatch_hooks_required');
@@ -90,6 +94,12 @@ export class PublicationHttp {
     save(join(dir, 'request.json'), { command: this.executable, executableHash: selected.sha256, executableSelection:selected, args, method, endpoint, bodySha256: hash(input), preparedAt: new Date().toISOString() });
     const env: NodeJS.ProcessEnv = this.readOnly?githubReadEnvironment(dir,this.existingGitHubAuth):
       { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat', PAGER: 'cat' };
+    const canRetry=this.readOnly&&this.existingGitHubAuth&&method==='GET'&&!payload&&!hooks;
+    if(canRetry&&this.emptyRead===endpoint){
+      const retry=githubReadRetry(env);
+      if(retry){Object.assign(env,retry);save(join(dir,'read-route.json'),{retryDirect:true});}
+    }
+    this.emptyRead=undefined;
     delete env.GH_DEBUG; delete env.GH_FORCE_TTY;
     let failure:string|null=null,result:Promise<void>|undefined,stop=()=>{},invoked=false,accepting=true,spawnAttempted=false,inputMayHaveBeenSubmitted=false;
     // The controller can hold its original queue transaction through both
@@ -127,6 +137,8 @@ export class PublicationHttp {
       save(join(dir,'dispatch-error.json'),{reason:e instanceof Error?e.message:'publication_dispatch_unknown',spawnAttempted,inputMayHaveBeenSubmitted,remoteAcceptanceVerified:false,at:new Date().toISOString()});throw e;
     }finally{accepting=false;}
     await result;
+    if(canRetry&&(!failure||failure==='publication_http_timeout')&&
+       !(await readFile(join(dir,'stdout.http'))).length)this.emptyRead=endpoint;
     if (failure) throw new Error(failure);
     try{assertGhExecutableUnchanged(selected);}catch(e){save(join(dir,'executable-changed.json'),{reason:'gh_executable_changed_during_operation',phase:'after_process_exit',inputMayHaveBeenSubmitted,remoteAcceptanceVerified:false});throw e;}
     const raw = await readFile(join(dir, 'stdout.http'));

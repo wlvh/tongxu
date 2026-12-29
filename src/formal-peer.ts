@@ -62,7 +62,7 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
     if(replies.length!==1||!replies[0].result||replies[0].error)fail();return replies[0];};
   const one=(method:string)=>{const matches=sent.filter(row=>row.method===method);if(matches.length!==1)fail();return matches[0];};
   const continued=sent.some(row=>row.method==='session/resume');
-  if(continued&&(stage.key.endsWith('/impact-initial')||sent.some(row=>row.method==='session/new')||
+  if(continued&&(sent.some(row=>row.method==='session/new')||
      !initialize.agentCapabilities?.sessionCapabilities?.resume))fail();
   const opened=one(continued?'session/resume':'session/new'),started=one('initialize');
   const cwd=join(dirname(stage.directory),stage.key.split('/')[0]+'-impact-project-worktree');
@@ -72,6 +72,13 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   const turn=sent.findLast(row=>row.method==='session/prompt');
   const boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===turn?.id);
   const boundary=boundaries[0],text=turn?.params?.prompt?.[0]?.text;
+  if(continued&&stage.key.endsWith('/impact-initial')){
+    const envelope=JSON.parse(text),body=envelope.taskAndEvidence;
+    if(!request.agyLocalEvidence||sent.filter(r=>r.method==='session/prompt').length!==1||
+       body?.phase!=='continue-interrupted-initial'||!/^([a-f0-9]{64})$/.test(body.originalInputSha256)||
+       envelope.workspace!==cwd||envelope.rolePolicy?.source!=='adopted_workflow'||
+       hash(envelope.rolePolicy.text)!==stage.systemSha256)fail();
+  }
   const closedTerminal=closed?agyClosedPromptTerminal(sent,received,native.sessionId,turn?.id,read('exit.json')):null;
   if(closed&&(!closedTerminal||!ownedProcessGroupEnded(read('process.json').pid)))fail();
   if(request.agyLocalEvidence){

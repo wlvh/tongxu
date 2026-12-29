@@ -93,7 +93,7 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   const exchangeRounds=exchanges.length;
   if(!exchangeRounds)unknown();
   const {fact,peer:assessed}=replayVerification(batch,request.focusedVerification===true,exchangeRounds,
-    (name,second)=>report(key(name),second));
+    (name,second)=>report(key(name),second),request.carryAgreedGaps===true);
   const repairScope=records.checkedRepairScope(state.operation);
   if(!repairScope&&(formalDisagreements(fact,assessed).length||!fact.assessments.some(a=>a.decision==='confirmed')||
      fact.assessments.some(a=>a.decision==='needs_evidence'||isFormalCoverageFinding(a.id)&&a.decision==='confirmed'))||

@@ -10,7 +10,7 @@ import {firstCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {runProjectIssueDraft,readProjectIssueDraft} from '../../src/project-issue-draft.js';
 import type {BoundedCodexSession} from '../../src/repair-native.js';
 
-for(const mode of ['history','writer','author-refusal','plan-refusal','permission','stop'] as const)
+for(const mode of ['history','writer','author-refusal','plan-refusal','permission','stop','stop-running'] as const)
 test('native draft and acceptance plan: '+mode,async t=>{
  const f=await formalFixture(t),bin=f.n.config.codexExecutable;
  const {H,repository}=f.live.candidate;
@@ -20,6 +20,7 @@ test('native draft and acceptance plan: '+mode,async t=>{
  const result="finish({candidateH:'"+H+"',...(m.params.outputSchema.properties.title?{title:'Export reports'}:{}),report:'Verify the download.'});return;";
  const action=mode.endsWith('refusal')?`if(!!m.params.outputSchema.properties.title===${mode==='author-refusal'}){
    emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'failed',error:{codexErrorInfo:'cyberPolicy',message:'Original draft refusal.'}}}});return;}`+result:
+   mode==='stop-running'?'return;':
    mode==='permission'||mode==='stop'?`waiting=m;emit({id:'confirm',method:'item/commandExecution/requestApproval',params:{threadId:thread.id,turnId:current,itemId:'check-node',command:'node --version',cwd:thread.cwd}});return;`:result;
  assert.ok(code.includes(marker));
  await writeFile(bin,code.replace(marker,action+marker)
@@ -38,18 +39,40 @@ test('native draft and acceptance plan: '+mode,async t=>{
  const original=process.kill;
  const occupied=()=>t.mock.method(process,'kill',(pid:number,signal?:number|string)=>
    pid<0&&signal===0?true:original(pid,signal as NodeJS.Signals));
- if(mode==='stop'){
-   store.registerIssueProposal(scope as any,requestId,goal,H,firstCodingWorkflowRevision);
-   const pending=run(),ended=assert.rejects(pending);
-   for(let i=0;i<500&&!sessions[0]?.currentCommandApproval();i++)await new Promise(r=>setTimeout(r,10));
-   assert.ok(sessions[0]?.currentCommandApproval());
-   work.issueProposals.set(dir,{session:sessions[0],promise:pending});
+ if(mode==='stop'||mode==='stop-running'){
+   const {git,exists}=await import('../../src/repair-workspace.js');
+   await git(f.entry.objects,['remote','add','draft-fixture','https://github.com/'+repository+'.git']);
+   t.mock.method(store,'settings',()=>({repositoryPath:f.entry.objects}));
+   Object.assign(work,{config:{owner:{}},accepting:true,selectedWorkflow:()=>firstCodingWorkflowRevision,executor:async()=>f.n.config});
+   const unrelated=randomUUID();
+   const started=async(id:string)=>{
+     assert.equal((await work.draftIssue(scope,{...body,requestId:id})).state,'running');
+     const job=work.issueProposals.get(join(f.root,id));
+     for(let i=0;i<500;i++){
+       if(job.session?.controlState().currentTurnActive&&
+          (mode==='stop-running'||job.session.currentCommandApproval()))return job;
+       await new Promise(r=>setTimeout(r,10));
+     }
+     assert.fail('draft did not reach its requested state');
+   };
+   const other=await started(unrelated);
+   const job=await started(requestId);
+   assert.equal(!!(await work.issueDraftState(scope)).nativeCommand,mode==='stop');
    await work.stopIssueDraft(scope,requestId);
-   await ended;
-   assert.equal(sessions.length,1);
-   assert.equal((await work.issueDraftState(scope)).state,'stopped');
-   assert.equal((await work.draftIssue(scope,body)).state,'stopped');
-   assert.throws(()=>store.sealIssueProposal(scope as any,requestId,'0'.repeat(64)),/original_changed/);
+   await job.promise;
+   assert.ok(other.session.controlState().currentTurnActive);
+   assert.equal(store.issueProposal(scope as any,unrelated)?.stopped,0);
+   assert.equal(await exists(join(dir,'plan')),false);
+   const wire=await readFile(join(dir,'author/stdin.ndjson'),'utf8');
+   assert.equal(wire.trim().split('\n').filter(l=>JSON.parse(l).method==='turn/start').length,1);
+   await work.stopIssueDraft(scope,unrelated);await other.promise;
+   const reopen=await ProjectWorkStore.open(f.root);t.after(()=>reopen.close());
+   const restored=Object.assign(Object.create(ProjectWork.prototype),{store:reopen,issueProposals:new Map(),issueDraftRoot:()=>f.root});
+   assert.equal((await restored.issueDraftState(scope)).state,'stopped');
+   assert.equal((await restored.draftIssue(scope,body)).state,'stopped');
+   assert.equal(await exists(join(dir,'plan')),false);
+   assert.equal(await readFile(join(dir,'author/stdin.ndjson'),'utf8'),wire);
+   assert.throws(()=>reopen.sealIssueProposal(scope as any,requestId,'0'.repeat(64)),/original_changed/);
    return;
  }
  if(mode==='writer'){

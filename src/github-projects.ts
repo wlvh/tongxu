@@ -1,3 +1,4 @@
+import {githubReadRetry} from './github-read-retry.js';
 import {execFile} from 'node:child_process';
 import {isAbsolute,join} from 'node:path';
 import {access} from 'node:fs/promises';
@@ -56,14 +57,23 @@ export const currentGitHubReader:GitHubReaderFactory=async signal=>{
     const args=['api','--hostname','github.com','--method','POST','--include','-H','Accept: application/vnd.github+json','graphql','--input','-'];
     // GraphQL uses POST for a fixed query document; no mutation text or
     // arbitrary endpoint/operation is accepted from the browser or a report.
-    const raw=await new Promise<string>((resolve,reject)=>{
+    const get=(route:NodeJS.ProcessEnv)=>new Promise<string>((resolve,reject)=>{
       let ended=false,result:{error:Error|null;stdout:string}|undefined;
       const finish=()=>{if(!ended||!result)return;result.error?reject(result.error):resolve(result.stdout);};
-      const child=execFile(selected.realpath,args,{env,signal,killSignal:'SIGKILL',timeout:20000,maxBuffer:8*1024*1024},(error,stdout,stderr)=>{
+      const child=execFile(selected.realpath,args,{env:route,signal,killSignal:'SIGKILL',timeout:20000,maxBuffer:8*1024*1024},(error,stdout,stderr)=>{
         const problem=signal.aborted?new GitHubProjectError('github_read_cancelled'):error&&!/^HTTP\/\S+\s+\d+/.test(stdout)?new GitHubProjectError((error as any).code==='ENOENT'?'github_cli_missing':/gh auth login|not logged|authentication required/i.test(stderr)?'github_not_signed_in':'github_connection_unavailable'):null;
-        result={error:problem,stdout};finish();
+        result={error:problem,stdout};
+        if(problem&&stdout.length===0)empty=true;
+        finish();
       });
       child.once('close',()=>{ended=true;finish();});child.stdin?.on('error',()=>{});child.stdin?.end(JSON.stringify({query:queries[operation],variables}));
+    });
+    let empty=false;
+    const raw=await get(env).catch(error=>{
+      const retry=githubReadRetry(env);
+      if(!retry||signal.aborted||!empty||!(error instanceof GitHubProjectError)||error.message!=='github_connection_unavailable')throw error;
+      assertGhExecutableUnchanged(selected);
+      return get(retry);
     });
     try{assertGhExecutableUnchanged(selected);}catch{fail('github_cli_changed_during_read');}
     try{return parseGh(raw);}catch{return fail();}

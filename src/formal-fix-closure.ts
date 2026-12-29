@@ -1,17 +1,19 @@
+import {readReviewHistory} from './review-process-history.js';
 import {impactExchangeStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {lstatSync,readdirSync,readFileSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {cancelledAgyPage,cancelledAgyVerification,readCaptureGapOriginals} from './formal-capture-gap.js';
+import {reviewWriterResumeStage,cancelledAgyMaterial,cancelledAgyPage,cancelledAgyVerification,endedAgyCorrectionSource,verifyAgyVerificationChain,readCaptureGapOriginals,verifyInterruptedInitialPeer} from './formal-capture-gap.js';
+import {correctedVerification} from './formal-verification-correction.js';
 import {formalPeerIsAgy,verifyFormalAgyPeer} from './formal-peer.js';
 import {primaryReviewPageFile} from './formal-review-material.js';
-import type {FormalReviews} from './formal-review-store.js';
+import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import type {FixContinuation} from './formal-review-resume.js';
 import {verifiedWriterChecks} from './formal-review-writer.js';
 import type {RepairPlan} from './repair.js';
 import {reviewExtraBytes,reviewFileBytes} from './implementation-capture.js';
-import {interruptedReviewPage,readRepairSession} from './repair-native.js';
+import {interruptedReviewPage,readRecoveredScope,readRepairSession} from './repair-native.js';
 import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implementation-validation.js';
 import {checkPreparedProjectTest,projectModelTestResult,validateProjectContract,type ProjectContract} from './project-repair.js';
 import {formalRepairEnvironment,formalRepairRevisions,type AdoptedRepairRevision} from './formal-repair-inbox.js';
@@ -100,6 +102,37 @@ function checkRepairContinuation(wire:string,c:FixContinuation,original:Interrup
      canonical(body.repairScope)!==canonical(original.input.repairScope))unknown();
 }
 
+// A closed review client is re-read one segment at a time. Separate only
+// the prefixes already authenticated by a returned review receipt from
+// fresh output, commands, test evidence and the latest client of each seat.
+export function reviewOutputAccounting(stages:Stage[],directory:string,round:number,expanded:boolean){
+  const prior=new Map<string,{bytes:number;sha256:string}>();
+  if(expanded)for(const role of ['reviewer','verifier_impact']){
+    const rows=stages.filter(row=>row.stage.role===role&&row.returned);
+    if(rows.length<2)continue;
+    const source=join(directory,'round-'+round+(role==='reviewer'?'-correctness-initial':'-impact-initial'));
+    if(rows[0]!.stage.directory!==source)unknown();
+    const latest=reviewSegment(rows.at(-1)!,rows);
+    for(const row of rows){
+      const segment=reviewSegment(row,rows),ref=row.returned!.proof.originals['stdout.ndjson'];
+      if(segment>=latest||!ref)continue;
+      const file=join(reviewSegmentPath(source,segment),'stdout.ndjson');
+      if(!Number.isSafeInteger(ref.bytes)||ref.bytes<1||ref.bytes<(prior.get(file)?.bytes??0))unknown();
+      prior.set(file,ref);
+    }
+  }
+  const limit=192*1024*1024+(expanded?2*reviewExtraBytes:0);
+  let retained=0,current=0;
+  return (path:string,raw:Buffer)=>{
+    const ref=prior.get(path);
+    if(ref&&(ref.bytes>raw.length||hash(raw.subarray(0,ref.bytes))!==ref.sha256))unknown();
+    retained+=ref?.bytes??0;
+    current+=raw.length-(ref?.bytes??0);
+    if(retained>limit||current>limit)unknown();
+    return {retained,current,limit};
+  };
+}
+
 async function verifyFixTransports(state:State,validation:Pick<FormalFixValidation,'round'|'stage'|'reportStage'|'lease'|'preservedIndexSha256'>,
     recoveryOriginals?:Record<string,string>,pendingFix=false){
   const {round,stage,lease}=validation,request=state.request,prefix='round-'+round+'/';
@@ -126,13 +159,13 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
   // Match the two output reserves used during native dual review. Retain
   // the original limits on individual files, directory count and inventory.
   const expanded=request.nativePrimaryWorkspace&&request.material.reviewPages&&request.nativePeerWorkspace&&formalPeerIsAgy(request);
-  const limit=192*1024*1024+(expanded?2*reviewExtraBytes:0);
-  let bytes=0;
+  const account=reviewOutputAccounting(stages,request.directory,round,!!expanded);
   const remember=(path:string,raw=fixedBytes(path))=>{
     const digest=hash(raw);
     if(files[path]!==undefined){if(files[path]!==digest)unknown();}
     else{
-      if((bytes+=raw.length)>limit||Object.keys(files).length>=4096)unknown();
+      if(Object.keys(files).length>=4096)unknown();
+      account(path,raw);
       files[path]=digest;
     }
     return raw;
@@ -176,24 +209,135 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
     if(!all.length||all[0]!.stage.directory!==initial)unknown();
     const position=(stage:typeof all[number])=>reviewSegment(stage,stage.stage.role==='fix'?stages:all);
     const sections=[...new Set(all.map(position))].map(segment=>({segment,rows:all.filter(stage=>position(stage)===segment)}));
-    const firstInterrupted=lane==='correctness'&&position(all[0]!)===1&&!!all[0]!.returned?.proof.followupSha256;
-    if(!sections[0]?.rows.length||!firstInterrupted&&position(all[0]!)!==0||sections.flatMap(s=>s.rows).some((stage,i)=>stage!==all[i]))unknown();
-    // An interrupted first transport has one input but no returned stage.
-    if(firstInterrupted)sections.unshift({segment:0,rows:[]});
+    const first=all[0]!,firstProof=first.returned!.proof;
+    const initialCount=position(first);
+    const peerInitial=lane==='impact'&&!codex&&initialCount>0&&first.stage.key===prefix+'impact-initial'&&
+      request.nativePeerWorkspace&&request.agyLocalEvidence&&formalPeerIsAgy(request);
+    const resumes=(peerInitial?first.dispatch?.peerContinuations:first.dispatch?.initialContinuations)??[];
+    const retained=peerInitial?firstProof.peerContinuations:firstProof.initialContinuations;
+    if(!sections[0]?.rows.length||sections.flatMap(s=>s.rows).some((stage,i)=>stage!==all[i])||
+       resumes.length!==initialCount&&!(initialCount===1&&!resumes.length)||
+       (initialCount>1||retained!==undefined)&&canonical(resumes)!==canonical(retained)||
+       !!initialCount!==!!firstProof.followupSha256||
+       initialCount&&!peerInitial&&(lane!=='correctness'||!firstProof.originals['implementation-resume.json']))unknown();
+    // Each earlier Google client sent just one initial prompt. The last
+    // independent history read must account for those exact prompts.
+    const peerInputs:Record<string,Buffer>={};
+    const checkPeerInput=(text:string,i:number)=>{
+      const task=JSON.parse(text).taskAndEvidence;
+      const previous=i>1?resumes[i-2]!.followupSha256:first.stage.inputSha256;
+      if(hash(text)!==(resumes[i-1]?.followupSha256??firstProof.followupSha256)||
+         task?.phase!=='continue-interrupted-initial'||task.originalInputSha256!==first.stage.inputSha256||
+         (i>1||task.previousInputSha256!==undefined)&&task.previousInputSha256!==previous)unknown();
+    };
+    if(peerInitial){
+      const {proof,lane:prior,reason}:{proof:NonNullable<FormalCaptureGap['interruptedReadback']>;
+        lane:FormalCaptureGap['lanes'][number];reason:string}=first.firstPeer??unknown();
+      const original=verifyInterruptedInitialPeer(request.directory,first.stage,proof,prior);
+      const earlier=[...prior.history?.prior??[],prior.files];
+      if(reason!=='formal_agy_permission_interrupted'||firstProof.captureSegment!==initialCount||earlier.length!==initialCount||
+         !firstProof.originals['source-continuation.json']||canonical(firstProof.firstPeer)!==canonical(first.firstPeer)||
+         original.executable!==request.aiSelections.verifier_impact.executable||
+         original.sessionId!==firstProof.native.sessionId||first.dispatch?.sessionId!==original.sessionId||
+         first.dispatch?.segment!==initialCount||first.dispatch.followupSha256!==firstProof.followupSha256||
+         first.dispatch.priorTurnId!==String(original.requestId)||hash(original.input)!==first.stage.inputSha256||
+         resumes.length&&resumes.at(-1)!.interruptedCaptureSha256!==firstProof.originals['source-continuation.json'].sha256||
+         firstProof.originals['agy-review-input.json']?.sha256!==original.attachmentSha256)unknown();
+      const retain=(dir:string,refs:typeof prior.files)=>{
+        directories[dir]=directoryNames(dir);
+        for(const [name,ref] of Object.entries(refs)){
+          const bytes=remember(join(dir,name));
+          if(bytes.length!==ref.bytes||hash(bytes)!==ref.sha256)unknown();
+        }
+      };
+      retain(join(request.directory,proof.name),proof.files);
+      for(const [i,refs] of earlier.entries()){
+        const dir=reviewSegmentPath(initial,i),name=interruptedInput(i),event=resumes[i];
+        retain(dir,refs);
+        const stdin=peerInputs[name]=remember(join(dir,'stdin.ndjson'));
+        const prompts=stdin.toString().trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.method==='session/prompt');
+        const prompt=prompts[0],text=prompt?.params?.prompt?.[0]?.text;
+        if(canonical(refs['stdin.ndjson'])!==canonical(firstProof.originals[name])||
+           prompts.length!==1||prompt.params?.sessionId!==original.sessionId||typeof text!=='string'||
+           event&&(event.segment!==i+1||event.sessionId!==original.sessionId||event.priorTurnId!==String(prompt.id)))unknown();
+        if(i)checkPeerInput(text,i);
+        else if(text!==original.input)unknown();
+      }
+    }
+    // Each interrupted initial input occupies one transport, but only the
+    // last transport owns a returned stage. Legacy single resumes predate
+    // the full event list on the returned proof.
+    if(codex)for(let i=initialCount-1;i>=0;i--)sections.unshift({segment:i,rows:[]});
+    const initialTurns:string[]=[];
+    // Each refusal belongs to the immediately preceding real client.
+    // A long review can encounter several distinct groups of refusals.
+    if(lane==='correctness')for(let index=1;index<sections.length;index++){
+      const {segment,rows}=sections[index]!,previous=sections[index-1]!.segment;
+      if(segment<=previous)unknown();
+      if(segment===previous+1)continue;
+      const resumed=rows[0]??unknown(),proof=resumed.returned!.proof;
+      // Material page recovery has its own authenticated prior input.
+      // Its gap can contain a dispatched turn, never a writer refusal.
+      if(proof.followupSha256&&/^round-[1-9]\d*\/correctness-material-[1-9]\d*$/.test(resumed.stage.key)&&
+         proof.originals['interrupted-stdin.ndjson']&&proof.originals['implementation-resume.json']&&
+         !json(join(reviewSegmentPath(initial,segment),'implementation-resume.json')).writerRefusal)continue;
+      // Interrupted repairs have their own per-attempt account checks below.
+      if(chain.length&&resumed===last&&resumed.stage.role==='fix')continue;
+      if(!request.nativePrimaryWorkspace||resumed.stage.role!=='reviewer'||!reviewWriterResumeStage(resumed.stage.key)||
+         proof.followupSha256||resumed.dispatch?.segment!==segment||proof.captureSegment!==segment||
+         !proof.originals['source-continuation.json'])unknown();
+      const source=reviewSegmentPath(initial,previous);
+      const bytes=remember(join(reviewSegmentPath(initial,segment),'implementation-resume.json'));
+      const link=JSON.parse(bytes.toString()),ref=proof.originals['implementation-resume.json'];
+      if(link.source!==source||link.fixAccountCheck!==undefined||link.interruption!==undefined||
+         ![link.proofSha256,link.before].every(value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value))||
+         !Array.isArray(link.writerRefusal)||link.writerRefusal.length!==segment-previous-1||
+         ref?.bytes!==bytes.length||ref.sha256!==hash(bytes))unknown();
+      const executable=request.aiSelections?.reviewer?.executable??request.config.codexExecutable;
+      // These rejected clients are already followed by a sealed, successful
+      // resume. Verify every refusal digest, without reusing their old PIDs
+      // as the identity of the current writer.
+      const verified=await readReviewHistory(()=>verifiedWriterChecks(source,request.directory,executable,link.writerRefusal));
+      accountChecks.push(verified.assertCurrent);
+      for(const [i,refs] of verified.originals.entries()){
+        const dir=reviewSegmentPath(source,i+1),probe=join(dir,'thread-before-resume');
+        directories[dir]=directoryNames(dir);
+        directories[probe]=directoryNames(probe);
+        for(const [name,digest] of Object.entries(refs))if(hash(remember(join(dir,name)))!==digest)unknown();
+      }
+      verified.assertCurrent();
+    }
+    // A scope recovered from a complete native reply closed its transport
+    // before the handoff. The first repair then starts on the next client.
+    const planRow=lane==='correctness'?all.find(s=>s.stage.key===prefix+'repair-scope'):undefined;
+    const recoveredScope=planRow?.returned?.proof.originals['native-boundary-failure.json']?planRow:undefined;
+    const recoveredSegment=recoveredScope?position(recoveredScope):-1;
+    if(recoveredScope){
+      const repair=stages[stages.indexOf(recoveredScope)+1]??unknown();
+      const prior=all[all.indexOf(recoveredScope)-1]??unknown();
+      const link=json(join(reviewSegmentPath(initial,recoveredSegment+1),'implementation-resume.json'));
+      if(!request.nativePrimaryWorkspace||!recoveredSegment||recoveredScope.dispatch?.segment!==recoveredSegment||
+         recoveredScope.returned!.proof.followupSha256||recoveredScope.stage.role!=='reviewer'||
+         position(prior)!==recoveredSegment||canonical(prior.returned!.proof.originals['source-continuation.json'])!==
+           canonical(recoveredScope.returned!.proof.originals['source-continuation.json'])||
+         repair.stage.key!==prefix+'fix'||repair.stage.role!=='fix'||
+         link.source!==reviewSegmentPath(initial,recoveredSegment)||!link.before||link.writerRefusal!==undefined||
+         !chain.length&&!pendingFix&&position(repair)!==recoveredSegment+1)unknown();
+    }
     // Only the final repair has a returned queue stage. Account for every
     // earlier wire in order, including those with no completed turns.
     const gaps=lane==='correctness'?chain.length+Number(pendingFix):0;
-    const start=gaps?position(scope!):-1;
+    const start=gaps?position(scope!)+Number(!!recoveredScope):-1;
     const fixSegments:number[]=[];
     if(gaps){
-      const offset=sections.findIndex(s=>s.segment===start);
+      const offset=sections.findIndex(s=>s.segment===position(scope!));
       if(offset<0||sections[offset]!.rows.at(-1)!==scope)unknown();
       let segment=start;
       for(let i=0;i<gaps;i++){
         const source=reviewSegmentPath(initial,segment);
         fixSegments.push(segment);
         interruptedSources.push(source);
-        if(i)sections.splice(offset+i,0,{segment,rows:[]});
+        if(i||recoveredScope)sections.splice(offset+i+Number(!!recoveredScope),0,{segment,rows:[]});
         const sent=chain[i];
         if(!sent)break; // The host checks any unsent attempts after the last interrupted input.
         const expected=sent.writerRefusal;
@@ -218,20 +362,39 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
       }
       if(!pendingFix&&position(last!)!==segment)unknown();
     }
+    const verificationChecks=new Map<number,(input:string)=>void>();
     for(const [index,{segment,rows:laneStages}] of sections.entries()){
       const step=fixSegments.indexOf(segment),isFix=step>=0;
-      const previous=isFix?last:sections[index+1]?.rows[0],prior=!!previous;
+      const initialGap=segment<initialCount;
+      const previous=isFix?last:initialGap?first:sections[index+1]?.rows[0],prior=!!previous;
       const directory=reviewSegmentPath(initial,segment);
       if(pendingFix)directories[directory]=directoryNames(directory);
-      const interrupted=codex&&prior&&(isFix||!!previous!.returned!.proof.followupSha256&&position(previous!)===segment+1);
-      const priorInput=isFix&&step?chain[step-1]!.followupSha256:previous?.stage.inputSha256;
+      const interrupted=codex&&prior&&(isFix||initialGap||!!previous!.returned!.proof.followupSha256&&position(previous!)===segment+1);
+      const priorInput=initialGap&&segment?resumes[segment-1]!.followupSha256:
+        isFix&&step?chain[step-1]!.followupSha256:previous?.stage.inputSha256;
       const complete=codex&&present(join(directory,'completed.json'));
-      const names=[...captureFiles,...(codex?[prior&&!complete?'native-boundary-failure.json':'completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
+      const recovered=segment===recoveredSegment?recoveredScope:undefined;
+      if(planRow&&laneStages.includes(planRow)&&!complete&&!interrupted&&!recovered)unknown();
+      const names=[...captureFiles,...(codex?[recovered||prior&&!complete?'native-boundary-failure.json':'completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
       if(codex&&index)names.push('implementation-resume.json');
       if(present(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
       if(interrupted){
         const history=await interruptedReviewPage(directory,isFix&&pendingFix?'resume':'history');
         if(hash(history.previousMessages.at(-1)!.input)!==priorInput)unknown();
+        if(initialGap){
+          const event=resumes[segment],turn=history.previousMessages.at(-1)!,binding=history.binding;
+          const ref=firstProof.originals[interruptedInput(segment)],bytes=remember(join(directory,'stdin.ndjson'));
+          const link=json(join(reviewSegmentPath(initial,segment+1),'implementation-resume.json'));
+          if(complete||history.previousMessages.length!==segment+1||turn.final!==null||
+             binding.run!==request.directory||binding.workspace!==workspace||binding.candidate.H!==request.candidate.H||
+             binding.inputManifestSha256!==request.material.sha256||binding.threadId!==firstProof.native.threadId||
+             binding.sessionId!==firstProof.native.sessionId||canonical(binding.turnIds)!==canonical([turn.turnId])||
+             initialTurns.includes(turn.turnId)||turn.turnId===firstProof.native.turnId||
+             ref?.bytes!==bytes.length||ref.sha256!==hash(bytes)||link.source!==directory||link.proofSha256!==history.proofSha256||
+             event&&(event.segment!==segment+1||event.priorTurnId!==turn.turnId||event.sessionId!==binding.sessionId||
+               event.interruptedCaptureSha256!==history.proofSha256))unknown();
+          initialTurns.push(turn.turnId);
+        }
         if(isFix){
           for(const name of ['native-project.json','inputs.json','launch.json','thread.json',
             'turn-'+history.binding.turnIds.length+'-intent.json'])remember(join(directory,name));
@@ -268,13 +431,72 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
         }
         if(present(join(directory,'capture-failure.json')))names.push('capture-failure.json');
       }
-      const cancelled=!codex&&previous?.returned?.proof.followupSha256&&impactExchangeStage(previous.stage.key)&&
-        position(previous)===segment+1&&formalPeerIsAgy(request)?
-        cancelledAgyVerification(directory,previous.stage,join(request.directory,'round-'+round+'-impact-project-worktree'),
-          request.aiSelections.verifier_impact.executable,all[0]!.returned!.proof.native.sessionId,laneStages.at(-1)!.returned!.proof):null;
+      // A cancelled page can follow complete replies on the very same
+      // transport. Only its last prompt may be missing a returned stage.
+      const page=laneStages.find(s=>s.returned?.proof.sameSegmentMaterial!==undefined||s.dispatch?.sameSegmentMaterial!==undefined);
+      if(page){
+        const proof=page.returned!.proof,dispatch=page.dispatch;
+        if(codex||!formalPeerIsAgy(request)||!request.nativePeerWorkspace||!request.agyLocalEvidence||
+           !index||page!==laneStages[0]||segment!==sections[index-1]!.segment+1||
+           !/^round-[1-9]\d*\/impact-material-[1-9]\d*$/.test(page.stage.key)||
+           proof.sameSegmentMaterial!==true||dispatch?.sameSegmentMaterial!==true||
+           proof.captureSegment!==segment||dispatch.segment!==segment||!proof.followupSha256||
+           proof.followupSha256!==dispatch.followupSha256||dispatch.sessionId!==firstProof.native.sessionId||
+           !proof.originals['source-continuation.json'])unknown();
+      }
+      const samePage=previous?.returned?.proof.sameSegmentMaterial===true;
+      const verification=previous?.dispatch?.verificationContinuations;
+      const correction=previous?.dispatch?.verificationCorrection;
+      const source=correction?endedAgyCorrectionSource(directory,previous!.stage,correction,laneStages.at(-1)!.returned!.proof):null;
+      if(source&&correction){
+        const dispatch=previous!.dispatch!,{proof,result}=previous!.returned!;
+        if(codex||verification||samePage||!formalPeerIsAgy(request)||!request.nativePeerWorkspace||!request.agyLocalEvidence||
+           correction.segment!==segment+1||position(previous!)!==correction.segment||proof.captureSegment!==correction.segment||
+           dispatch.segment!==correction.segment||dispatch.sessionId!==correction.sessionId||dispatch.priorTurnId!==correction.priorTurnId||
+           dispatch.followupSha256!==correction.followupSha256||proof.followupSha256!==correction.followupSha256||
+           canonical(proof.verificationCorrection)!==canonical(correction)||proof.originals['agy-review-input.json']?.sha256!==source.attachmentSha256||
+           proof.originals['rejected-verification.json']?.sha256!==correction.invalidFinalSha256||
+           proof.originals['rejected-verification.json'].bytes!==Buffer.byteLength(source.invalidFinal)||
+           proof.originals['source-continuation.json']?.sha256!==correction.interruptedCaptureSha256)unknown();
+        verificationChecks.set(correction.segment,text=>{
+          const report=correctedVerification(source.input,source.invalidFinal,source.attachment,text,result.finalText);
+          if(canonical(report)!==canonical(result.report))unknown();
+        });
+      }
+      // When the first prompt on a separate client was cancelled, keep
+      // that client's full inventory without consuming the previous reply.
+      const standalone=verification?.[0]?.standalone===true;
+      const base=segment+Number(standalone);
+      const cancelled=source??(!codex&&previous?.returned?.proof.followupSha256&&!standalone&&(samePage||impactExchangeStage(previous.stage.key))&&
+        position(previous)===segment+(verification?.length??1)&&formalPeerIsAgy(request)?
+        (samePage?cancelledAgyMaterial:cancelledAgyVerification)(directory,previous.stage,join(request.directory,'round-'+round+'-impact-project-worktree'),
+          request.aiSelections.verifier_impact.executable,all[0]!.returned!.proof.native.sessionId,laneStages.at(-1)!.returned!.proof):null);
+      if(verification){
+        const dispatch=previous!.dispatch!,last=verification.at(-1);
+        if(codex||samePage||correction||!formalPeerIsAgy(request)||!request.nativePeerWorkspace||!request.agyLocalEvidence||
+           !last||position(previous!)!==base+verification.length||dispatch.segment!==last.segment||dispatch.sessionId!==last.sessionId||
+           dispatch.priorTurnId!==last.priorTurnId||dispatch.followupSha256!==last.followupSha256)unknown();
+        const executable=request.aiSelections.verifier_impact.executable;
+        const aborted=standalone?cancelledAgyVerification(reviewSegmentPath(initial,base),previous!.stage,
+          join(request.directory,'round-'+round+'-impact-project-worktree'),executable,firstProof.native.sessionId,{}):cancelled??unknown();
+        const checked=verifyAgyVerificationChain(initial,base,previous!.stage,executable,
+          firstProof.native.sessionId,aborted,verification,previous!.returned!.proof);
+        verificationChecks.set(position(previous!),checked.checkFinal);
+        const extra=standalone?[aborted.files,...checked.middle]:checked.middle;
+        for(const [i,refs] of extra.entries()){
+          const dir=reviewSegmentPath(initial,segment+i+1);
+          directories[dir]=directoryNames(dir);
+          for(const [name,ref] of Object.entries(refs)){
+            const bytes=remember(join(dir,name));
+            if(bytes.length!==ref.bytes||hash(bytes)!==ref.sha256)unknown();
+          }
+        }
+      }
+      if(samePage&&(!cancelled||previous!.dispatch?.priorTurnId!==String(cancelled.requestId)||
+         previous!.returned!.proof.originals['agy-review-input.json']?.sha256!==cancelled.attachmentSha256))unknown();
       if(cancelled&&(canonical(cancelled.files['stdin.ndjson'])!==canonical(previous!.returned!.proof.originals['interrupted-stdin.ndjson'])||
         hash(remember(join(previous!.stage.directory,'agy-review-input.json')))!==cancelled.attachmentSha256))unknown();
-      if(!codex&&pendingFix&&laneStages[0]?.returned?.proof.followupSha256&&!impactExchangeStage(laneStages[0].stage.key)){
+      if(!codex&&pendingFix&&!page&&laneStages[0]!==first&&laneStages[0]?.returned?.proof.followupSha256&&!impactExchangeStage(laneStages[0].stage.key)){
         const row=laneStages[0],source=reviewSegmentPath(initial,segment-1);
         const original=cancelledAgyPage(source,row.stage,join(request.directory,'round-'+round+'-impact-project-worktree'),
           request.aiSelections.verifier_impact.executable,row.returned!.proof.native.sessionId);
@@ -282,8 +504,10 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
            hash(remember(join(row.stage.directory,'agy-review-input.json')))!==original.attachmentSha256)unknown();
         for(const [name,ref] of Object.entries(original.files))if(hash(remember(join(source,name)))!==ref.sha256)unknown();
       }
-      const originals=cancelled?cancelled.files:interrupted?Object.fromEntries(names.map(n=>[n,{sha256:hash(fixedBytes(join(directory,n)))}])):
-        readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(request));
+      // A recovered scope has a sealed exit and transcript on its returned
+      // stage, independently checked against the later original write session.
+      const originals=cancelled?cancelled.files:interrupted||recovered?Object.fromEntries(names.map(n=>[n,{sha256:hash(fixedBytes(join(directory,n)))}])):
+        readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(request),!!prior&&codex&&complete);
       const wire:Record<string,Buffer>={};
       for(const [name,ref] of Object.entries(originals)){
         const path=join(directory,name);wire[name]=remember(path);
@@ -292,6 +516,49 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
       const inputs=wire['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line))
         .filter(frame=>frame.method===(codex?'turn/start':'session/prompt'))
         .map(frame=>(codex?frame.params.input[0].text:frame.params.prompt[0].text) as string);
+      const verificationCheck=verificationChecks.get(segment);
+      for(const row of laneStages){
+        const proof=row.returned!.proof,links=row.dispatch?.verificationContinuations;
+        if((row.dispatch?.verificationCorrection||proof.verificationCorrection)&&(row!==laneStages[0]||!verificationCheck||
+           links||proof.verificationContinuations||canonical(proof.verificationCorrection)!==canonical(row.dispatch?.verificationCorrection)))unknown();
+        if((links||proof.verificationContinuations)&&(row!==laneStages[0]||!verificationCheck||!links||
+           proof.verificationContinuations&&canonical(proof.verificationContinuations)!==canonical(links)))unknown();
+      }
+      verificationCheck?.(inputs[0]!);
+      if(page||verificationCheck||peerInitial&&segment===initialCount){
+        // The same client may already hold more pages. Verify the precise
+        // prefix sealed with its first complete reply, not the final page.
+        const row=page??(verificationCheck?laneStages[0]!:first),proof=row.returned!.proof;
+        const evidence:Record<string,Buffer>=row===first?{...peerInputs}:{};
+        if(row===first)Object.assign(wire,peerInputs);
+        for(const name of ['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson','process.json','launch.json',
+            'executable.json','native-project.json','session.json','initialize.json','selection.json','profile.json','agy-review-input.json']){
+          const ref=proof.originals[name];
+          const bytes=wire[name]??remember(join(name==='agy-review-input.json'?row.stage.directory:directory,name));
+          if(!ref||ref.bytes>bytes.length||!name.endsWith('.ndjson')&&ref.bytes!==bytes.length||
+             hash(bytes.subarray(0,ref.bytes))!==ref.sha256)unknown();
+          evidence[name]=bytes.subarray(0,ref.bytes);
+        }
+        if(page){
+          const body=JSON.parse(inputs[0]!).taskAndEvidence;
+          if(body?.phase!=='continue-interrupted-material'||body.originalInputSha256!==page.stage.inputSha256||
+             body.originalInput?.sha256!==proof.originals['agy-review-input.json'].sha256)unknown();
+        }else if(row===first)checkPeerInput(inputs[0]!,segment);
+        const sent=evidence['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line));
+        if(sent[1]?.method!=='session/resume'||sent[1].params?.sessionId!==firstProof.native.sessionId)unknown();
+        verifyFormalAgyPeer(request,{...row.stage,inputSha256:proof.followupSha256},proof.native,
+          evidence,row.returned!.result.finalText);
+      }
+      if(codex&&initialCount&&segment<=initialCount){
+        const envelope=JSON.parse(inputs[0]!),body=envelope.taskAndEvidence;
+        const expected=segment?resumes[segment-1]?.followupSha256??firstProof.followupSha256:first.stage.inputSha256;
+        if(hash(inputs[0]!)!==expected||envelope.rolePolicy?.source!=='adopted_workflow'||
+           hash(envelope.rolePolicy.text)!==first.stage.systemSha256||body?.material?.sha256!==first.stage.materialSha256||
+           (segment?body.phase!=='continue-interrupted-initial'||body.originalInputSha256!==first.stage.inputSha256||
+             body.previousTurnId!==initialTurns[segment-1]:body.phase!=='independent-initial')||
+           segment===initialCount&&(firstProof.followupSha256!==expected||
+             firstProof.originals['implementation-resume.json'].sha256!==files[join(directory,'implementation-resume.json')]))unknown();
+      }
       if((interrupted||cancelled)&&hash(inputs.pop()!)!==priorInput)unknown();
       if(canonical(inputs.map(input=>hash(input)))!==canonical(laneStages.map(s=>s.returned!.proof.followupSha256??s.stage.inputSha256)))unknown();
       if(lane==='correctness')for(const [index,s] of laneStages.entries())if(s.stage.role==='fix'){
@@ -308,6 +575,7 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
         if(image)turnImages.set(s.returned!.proof.native.turnId,image);
       }
       for(const s of laneStages){
+        if(s!==page&&(s.returned!.proof.sameSegmentMaterial!==undefined||s.dispatch?.sameSegmentMaterial!==undefined))unknown();
         if(s.returned!.proof.native.sessionId!==all[0]!.returned!.proof.native.sessionId)unknown();
         if(pendingFix){
           for(const name of ['agy-review-input.json',primaryReviewPageFile]){
@@ -331,8 +599,25 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
         verifyFormalAgyPeer(request,{...row.stage,inputSha256:proof.followupSha256??row.stage.inputSha256},
           proof.native,wire,result.finalText,true);
       }
-      if(codex&&(!prior||complete)){
-        const completed=await readRepairSession(directory);
+      if(codex&&(recovered||!prior||complete)){
+        const capture=recovered?await readReviewHistory(()=>readRecoveredScope(directory,'history')):null;
+        if(capture&&recovered){
+          const {proof,result}=recovered.returned!;
+          if(complete||interrupted||laneStages.at(-1)!==recovered||capture.turnId!==proof.native.turnId||
+             capture.binding.threadId!==proof.native.threadId||capture.binding.sessionId!==proof.native.sessionId||
+             hash(capture.input.input)!==recovered.stage.inputSha256||canonical(capture.report)!==canonical(result))unknown();
+          for(const [name,bytes] of Object.entries(capture.originals)){
+            const ref=proof.originals[name],path=join(directory,name);
+            if(!files[path])remember(path);
+            if(!ref||bytes.length!==ref.bytes||files[path]!==ref.sha256||hash(bytes)!==ref.sha256)unknown();
+          }
+        }
+        // The writer itself must have exited. Only its sealed predecessor
+        // history is replayed without looking up old process identifiers.
+        const afterScope=!!recoveredScope&&segment===recoveredSegment+1;
+        if(afterScope&&!ownedProcessGroupEnded(json(join(directory,'process.json')).pid))unknown();
+        const completed=capture?.parsed??(afterScope||prior?await readReviewHistory(()=>readRepairSession(directory)):
+          await readRepairSession(directory));
         if(completed.binding.run!==request.directory||completed.binding.inputManifestSha256!==request.material.sha256||
            completed.binding.sessionId!==laneStages[0]!.returned!.proof.native.sessionId||completed.turns.length!==laneStages.length||
            completed.turns.some((turn,i)=>{
@@ -416,8 +701,7 @@ export async function inspectPreparedFixTest(state:State){
   const root=join(request.directory,round===request.round?'project':'project-round-'+round);
   const lease=JSON.parse(fixedBytes(join(root,'workspace','.git','tongxu-writer.json')).toString()) as Lease;
   if(!state.holdsTarget||state.stopped||state.terminal||state.failedFix||state.fixWorkspaceRelease||!state.canCheckEndedFix||
-     !request.nativePrimaryWorkspace||request.projectWorkTest||request.projectWork||request.projectCombination||
-     request.supplementVerification||request.material.sourceEvidence?.adoptedProjectSupplements?.length||
+     !request.nativePrimaryWorkspace||request.nativePrimaryWorkspace.restriction==='read-only'||request.peerMode||
      state.stages.at(-1)?.stage.key!==stage||processState(lease.controllerPid)!=='ended')unknown();
   const verified=await verifyFixTransports(state,{round,stage,reportStage:stage,lease});
   const {operation,workspace,plan,project,grant,files,last,json,controller}=verified;
@@ -460,13 +744,23 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
      tests.some((test,i)=>i>0&&test.kind==='independent'||test.kind==='ordinary'&&i!==1))unknown();
   const {request,stages,last,root,workspace,operation,lock,lease,grant,plan,project,files,directories,
     remember,scan,json,turnImages,revisions,controller}=await verifyFixTransports(state,validation,recoveryOriginals);
+  // The original intent keeps its author. Work-specific tests registered
+  // after the exclusive continuation belong to its new controller.
+  const continuationPath=join(operation,'tests/formal-final/test-continuation.json');
+  let laterController=controller;
+  if(present(continuationPath)){
+    const c=json(continuationPath);
+    if(c.priorController!==controller||c.inputHash!==validation.treeSha256||c.testPlanSha256!==project.testPlanSha256||
+       !Number.isSafeInteger(c.controllerPid)||c.controllerPid<2||c.controllerPid!==process.pid&&processState(c.controllerPid)!=='ended')unknown();
+    laterController=c.controllerPid;
+  }
   const inspected=new Set<string>();
   const inspect=async(directory:string,selected:ProjectContract)=>{
     const skip=new Set(['work','material-work','candidate-checkout',...selected.generatedDirectories.map((_,i)=>'generated-'+i)]
       .map(name=>join(directory,name)));
     scan(directory,skip);
     const validated=await readFailedValidationTests(directory,{...plan,project:selected},false);
-    if(validated.controllerPid!==controller||validated.result.exit.signal!==null)unknown();
+    if(validated.controllerPid!==(directory.startsWith(operation+'/tests/')?controller:laterController)||validated.result.exit.signal!==null)unknown();
     inspected.add(directory);return validated;
   };
   const toolRoot=join(operation,'tests');

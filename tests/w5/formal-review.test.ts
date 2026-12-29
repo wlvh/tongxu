@@ -69,3 +69,28 @@ test('limited repair cannot select gaps, disagreement, unconfirmed work or an is
      {items:[approved,approved]},{items:[{...approved,evidence:[]},wait]},{items:[{...approved,independent:null},wait]}])
    assert.throws(()=>verifiedRepairScope(basis,{...scope,...changed}),/formal_repair_scope_unverified/);
 });
+
+test('dual verification can answer every finding from two valid reports',()=>{
+ const candidate={repository:'fixture/reception',pr:1,H:'a'.repeat(40),B:'b'.repeat(40),target:'main',requirementsSha256:'c'.repeat(64)};
+ const inputSha256='d'.repeat(64);
+ const report=(size:number)=>validateFormalReview({candidateH:candidate.H,reviewedInputSha256:inputSha256,verdict:'REWORK_REQUIRED',
+  report:'Explicit protocol findings',findings:Array.from({length:size},(_,i)=>({id:String(i).padStart(128,'a'),priority:1,description:'Observed concern',evidence:['test.mjs']})),coverageGaps:[],ownerQuestions:[]},candidate.H,inputSha256);
+ const a=report(11),b=report(10);
+ const findings=[...a.findings.map(f=>({...f,id:'correctness:'+f.id})),...b.findings.map(f=>({...f,id:'impact:'+f.id}))];
+ const batch=formalBatch(candidate,{...a,findings});
+ const assessments=findings.map(f=>({id:f.id,decision:'confirmed',report:'Evidence checked',evidence:['test.mjs']}));
+ const result={candidateH:candidate.H,batchSha256:batch.sha256,report:'Verified whole batch',assessments};
+ assert.equal(validateFormalVerification(result,batch).assessments.length,21);
+ assert.throws(()=>validateFormalVerification({...result,assessments:assessments.slice(0,20)},batch),/formal_complete_batch_verification_required/);
+});
+
+test('formal refutation identity reuses the original digest for reordered and repeated evidence',()=>{
+ const H='a'.repeat(40),requirementsSha256='b'.repeat(64),candidate={repository:'fixture/reception',pr:1,H,B:'c'.repeat(40),target:'fixture',requirementsSha256};
+ const pass={candidateH:H,reviewedInputSha256:requirementsSha256,verdict:'PASS' as const,report:'Original exchange',findings:[],coverageGaps:[],ownerQuestions:[]};
+ const finding={id:'F1',priority:1 as const,description:'The same finding',evidence:['sample-1.txt','sample-0.txt','sample-0.txt']};
+ const page={...pass,verdict:'REWORK_REQUIRED' as const,findings:[finding]};
+ const earlier={...page,findings:[{...finding,evidence:['sample-0.txt','sample-1.txt']}]};
+ const originalBatch=dualFormalBatch(candidate,[page,pass],[pass]);
+ assert.deepEqual(dualFormalBatch(candidate,[earlier,page,pass],[pass]),originalBatch);
+ assert.deepEqual(originalBatch?.findings,[{...finding,id:'correctness:F1'}]);
+});

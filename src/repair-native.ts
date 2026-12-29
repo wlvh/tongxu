@@ -1,6 +1,6 @@
 import {implementationFileBytes,implementationOutputBytes,localReviewOutput,reviewExtraBytes,reviewFileBytes} from './implementation-capture.js';
 import {reviewProgress} from './formal-review-wait.js';
-import {readingReviewHistory,reviewGroupEnded} from './review-process-history.js';
+import {readReviewHistory,readingReviewHistory,reviewGroupEnded} from './review-process-history.js';
 import {formalMaterialPageTurns,extraVerificationTurns} from './formal-review-contract.js';
 import {parseEditProfile,type EditProfile} from './repair-edits.js';
 import {projectChatToolsFor,projectChatInstructionsFor} from './project-chat-contract.js';
@@ -17,7 +17,7 @@ import { execFile } from 'node:child_process';
 import {parseNativeControlRequest,type NativeControlRequest,type NativeControlReceipt,type NativeControlPolicy} from './native-control-contract.js';
 import {canonical} from './comparison.js';
 import { hash } from './snapshot.js';
-import { commandTerminals, localCommandRequest, parseCodexResult, currentCodexProtocol, resultCliVersion, codexCommandApprovalMethod, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
+import { commandTerminals, localCommandRequest, formalEchoInputs, parseCodexResult, currentCodexProtocol, resultCliVersion, codexCommandApprovalMethod, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
 import { executable, LiveProcess, newStage, save, checkCapture } from './live-process.js';
 import { disabledFeatures, checkConfig, codexAccountGeneration, codexApiAccount, codexSubscriptionProvider, type Candidate, type CodexApiAccount } from './live-codex.js';
 import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,ownedProcessGroupEnded,projectFileMovesVersion } from './repair-workspace.js';
@@ -358,6 +358,8 @@ export class BoundedCodexSession {
     this.pendingCommandApproval=undefined;
     this.rpc.send(response);
   }
+  private resumeSourceSha256?:string;
+  get resumedFrom(){return this.resumeSourceSha256;}
   get executionBinding(){return structuredClone(this.binding);}
   get exercisedTools() { return this.pairs.filter(x => x.response.result.success).map(x => x.request.params.tool); }
   canContinueTurn(){return !!this.rpc&&!this.closed&&!this.rpc.exit&&!this.rpc.failure&&!this.boundaryFailure&&!this.activeTurn&&!this.pendingTurn&&!this.turnRunning;}
@@ -372,7 +374,7 @@ export class BoundedCodexSession {
     const binding=JSON.parse(originals['binding.json']!.toString()) as ResultBinding,pairs=JSON.parse(originals['reconciled-tools.json']!.toString()),inputs=JSON.parse(originals['inputs.json']!.toString()),contract=JSON.parse(originals['expected-requests.json']!.toString()),raw=originals['stdout.ndjson']!,wire=originals['stdin.ndjson']!;
     const sent=wire.toString().trim().split('\n').map(x=>JSON.parse(x));
     if(!isDeepStrictEqual(binding,this.binding)||!isDeepStrictEqual(inputs,this.inputs)||!isDeepStrictEqual(pairs,this.pairs)||binding.promptSha256!==hash(JSON.stringify({system:this.o.system,inputs}))||!isDeepStrictEqual(canonicalReplies(sent,raw,pairs,true),canonicalReplies(contract,raw,pairs,false))||pairs.some((x:any)=>!sent.some(m=>isDeepStrictEqual(m,x.response))))throw new Error('native_original_turn_contract_changed');
-    const parsed=parseCodexResult(raw,binding,pairs),turn=parsed.turns.at(-1),input=inputs.at(-1);
+    const parsed=parseCodexResult(raw,binding,pairs,{formalInputs:formalEchoInputs(sent)}),turn=parsed.turns.at(-1),input=inputs.at(-1);
     if(parsed.status!=='final_observed'||!turn?.final||!input||turn.id!==binding.turnIds.at(-1))throw new Error('native_original_turn_not_complete');
     const report=JSON.parse(turn.final.text);
     validateNativeReport(report,input.subjectCandidate,input.schema,this.preparationAllowsProjectScope(input.input,input.subjectCandidate.H));
@@ -574,23 +576,27 @@ export class BoundedCodexSession {
       let nativeResumeReplyId:number|undefined;
       const thread = nativeResume?await (async()=>{
         const threadId=nativeResume.binding.threadId;
-        const before=o.candidate.kind==='github-pr'?await formalThreadProbe(o.directory,nativeResume.binding,
+        const childIds=reviewChildIds('previousMessages' in nativeResume?nativeResume.previousMessages:undefined);
+        const before=o.candidate.kind==='github-pr'?await formalThreadProbe(o.directory,nativeResume.binding,childIds,
           {command:o.executable,selection:identity.externalSelection}):null;
         const original=before?.thread??(await this.request('thread/read',{threadId,includeTurns:true})).thread;
-        verifyImplementationHistory(original,nativeResume,nativeResume.binding.workspace);
+        verifyImplementationHistory(original,nativeResume,nativeResume.binding.workspace,undefined,before?.children);
         o.nativeProject!.checkRunning?.();
         refusal?.assertCurrent();
         nativeResumeReplyId=this.requestId+1;
         const resumed=await this.request('thread/resume',{threadId,cwd,excludeTurns:true,
           ...(o.nativeProject!.restriction?{sandbox:o.nativeProject!.restriction}:{})});
         const current=await this.request('thread/read',{threadId,includeTurns:true});
-        verifyImplementationHistory(current.thread,nativeResume,cwd,original);
+        const children=[];
+        for(const child of childIds)children.push((await this.request('thread/read',{threadId:child,includeTurns:true})).thread);
+        verifyImplementationHistory(current.thread,nativeResume,cwd,original,children);
         if(!sameOwnedThread(resumed.thread,{...nativeResume.binding,workspace:cwd})||resumed.model!==nativeResume.model||resumed.modelProvider!==nativeResume.modelProvider)
           throw new Error('native_resume_identity_changed');
         save(join(o.directory,'implementation-resume.json'),interruption?
           {interruption,proofSha256:nativeResume.proofSha256}:{source:o.nativeProject!.resumeCompletedFrom,proofSha256:nativeResume.proofSha256,
             ...(before?{before:before.digest}:{}),...(refusal?{writerRefusal:refusal.digests}:{}),
             ...(this.fixAccountCheck?{fixAccountCheck:true}:{})});
+        this.resumeSourceSha256=nativeResume.proofSha256;
         return resumed;
       })():o.nativeProject ? await this.request('thread/start', {
         ...codexThreadChoice(o.aiModel), cwd,
@@ -802,7 +808,7 @@ export class BoundedCodexSession {
       throw new Error('native_model_cyber_policy_refused');
     }
     if(this.o.control&&terminal.params.turn.status==='interrupted'){save(join(this.o.directory,`turn-${index}-terminal.json`),terminal);throw new Error('native_turn_interrupted');}
-    const parsed = parseCodexResult(Buffer.concat([this.previous?.raw??Buffer.alloc(0),await readFile(join(this.o.directory, 'stdout.ndjson'))]), this.binding, this.pairs,this.o.control?{allowInterruptedPredecessors:true}:{}),selected=parsed.turns[index - 1];
+    const parsed = parseCodexResult(Buffer.concat([this.previous?.raw??Buffer.alloc(0),await readFile(join(this.o.directory, 'stdout.ndjson'))]), this.binding, this.pairs,this.o.control?{allowInterruptedPredecessors:true}:{formalInputs:this.inputs}),selected=parsed.turns[index - 1];
     if(this.o.control?parsed.gaps.length||parsed.waiting.length||!selected?.started||selected.terminal!=='completed'||!selected.final||parsed.turns.some(t=>t.terminal===null):parsed.status!=='final_observed')throw new Error('controlled_result_not_final:' + parsed.gaps.join(','));
     const final = selected!.final!, report = JSON.parse(final.text);
     validateNativeReport(report, candidate, schema,sourcedPreparation);
@@ -816,7 +822,7 @@ export class BoundedCodexSession {
     if(this.o.control)save(join(this.o.directory,'control-state.json'),{schemaVersion:1,kind:'owned-runtime-control-state',binding:this.binding??null,requests:[...this.controlRequests].map(([id,value])=>({id,...value})),boundaryFailure:this.boundaryFailure,processExit:this.rpc.exit,permissionGranted:false,originalCaptureMustBeVerified:true});
     if (!this.binding?.turnIds.length || this.boundaryFailure || this.rpc.failure || this.rpc.exit?.code !== 0) return;
     const raw = await readFile(join(this.o.directory, 'stdout.ndjson'));
-    const parsed = parseCodexResult(Buffer.concat([this.previous?.raw??Buffer.alloc(0),raw]), this.binding, this.pairs,this.o.control?{allowInterruptedPredecessors:true}:{});
+    const parsed = parseCodexResult(Buffer.concat([this.previous?.raw??Buffer.alloc(0),raw]), this.binding, this.pairs,this.o.control?{allowInterruptedPredecessors:true}:{formalInputs:this.inputs});
     if (parsed.status === 'final_observed') {
       try {
         for (const [index, turn] of parsed.turns.entries()) {
@@ -931,9 +937,13 @@ function sameNativeRoute(settings:any,role:ResultBinding['role'],expected?:Codex
 }
 // History can be several MiB. Keep the pre-resume query in its own
 // closed read-only capture instead of charging both copies to the next turn.
-async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{command:string;selection:ExternalExecutable}){
+export function reviewChildIds(messages?:FormalMessage[]){
+ return messages?.at(-1)?.agents?.children.map(c=>c.threadId)??[];
+}
+async function formalThreadProbe(directory:string,binding:ResultBinding,children:string[],start?:{command:string;selection:ExternalExecutable}){
  const location=join(directory,'thread-before-resume');
- const params={threadId:binding.threadId,includeTurns:true},init={clientInfo:{name:'tongxu-formal-review-readback',version:'1.0.0'},capabilities:{experimentalApi:true}};
+ const reads=[binding.threadId,...children].map((threadId,i)=>({id:i+2,method:'thread/read',params:{threadId,includeTurns:true}}));
+ const init={clientInfo:{name:'tongxu-formal-review-readback',version:'1.0.0'},capabilities:{experimentalApi:true}};
  if(start){
    await newStage(location);
    const reader=new LiveProcess(location,start.command,['app-server','--listen','stdio://'],binding.workspace,process.env,undefined,start.selection);
@@ -941,7 +951,7 @@ async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{
    try{
      await reader.request('initialize',init,30000);
      reader.send({method:'initialized',params:{}});
-     await reader.request('thread/read',params,60000);
+     for(const {params} of reads)await reader.request('thread/read',params,60000);
    }finally{await reader.close();}
  }
  await checkCapture(location);
@@ -949,18 +959,278 @@ async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{
  const files=await Promise.all(names.map(name=>regular(join(location,name),reviewFileBytes(name,nativeCaptureFileLimit))));
  const [started,launch,stdin,stdout,exit]=files;
  const json=(b:Buffer)=>JSON.parse(b.toString()),frames=(bytes:Buffer)=>bytes.toString().trim().split('\n').map(line=>JSON.parse(line));
- const replies=frames(stdout!).filter(row=>row.id===2&&!row.method),opened=json(launch!),ended=json(exit!);
+ const replies=frames(stdout!).filter(row=>row.id!==1&&Object.hasOwn(row,'id')),opened=json(launch!),ended=json(exit!);
  if(ended.code!==0||ended.signal!==null||start&&!ownedProcessGroupEnded(json(started!).pid)||
     opened.cwd!==binding.workspace||canonical(opened.args)!==canonical(['app-server','--listen','stdio://'])||
-    canonical(frames(stdin!))!==canonical([{id:1,method:'initialize',params:init},{method:'initialized',params:{}},{id:2,method:'thread/read',params}])||
-    replies.length!==1||!replies[0].result?.thread)throw new Error('formal_resume_original_changed');
- return {thread:replies[0].result.thread,digest:hash(canonical(files.map(bytes=>hash(bytes)))),command:opened.command};
+    canonical(frames(stdin!))!==canonical([{id:1,method:'initialize',params:init},{method:'initialized',params:{}},...reads])||
+    replies.length!==reads.length||replies.some((row,i)=>row.id!==reads[i]!.id||row.method||row.error||
+       row.result?.thread?.id!==reads[i]!.params.threadId))throw new Error('formal_resume_original_changed');
+ return {thread:replies[0].result.thread,children:replies.slice(1).map(row=>row.result.thread),
+   digest:hash(canonical(files.map(bytes=>hash(bytes)))),command:opened.command};
 }
 type FormalCommand={id:string;command:string;declinedIn?:string;
   requireFailedTail?:{processId:string;startedAtMs:number;lastEventMs:number;exitMs:number};
   outcome?:{cwd:string;status:'completed'|'failed';exitCode:number}};
 type FormalMessage={turnId:string;input:string;final:string|null;commands?:FormalCommand[];interruptedAnswer?:string;
+  agents?:ReturnType<typeof interruptedReviewAgents|typeof delegatedReviewHistory>;checkedItemsSha256?:string;
   repairInputSha256?:string;compactions?:{id:string;startedAtMs:number;completedAtMs:number}[]};
+
+// A native first review can delegate investigations. A spawn receipt
+// only identifies the child; it cannot prove that the child has stopped.
+// Bind every local item to its own turn, then compare the finished items
+// against each provider history, including the children's replies to root.
+export function interruptedReviewAgents(binding:ResultBinding,received:any[],exitAt:string){
+ const root=binding.threadId,turnId=binding.turnIds[0];
+ const events=received.filter(e=>['turn/started','turn/completed','item/started','item/completed',
+   'item/commandExecution/terminalInteraction'].includes(e.method));
+ if(!received.some(e=>e.params?.item?.type==='subAgentActivity'||e.params?.threadId&&e.params.threadId!==root))return;
+ const fail=():never=>{throw Error('formal_exchange_interruption_unconfirmed');};
+ if(binding.role!=='reviewer'||binding.candidate.kind!=='github-pr'||!binding.formalMaterialPaging||
+    binding.turnIds.length!==1||
+    received.some(e=>e.method&&(Object.hasOwn(e,'id')||e.method==='error'||e.method==='turn/completed')))fail();
+ const ids=new Set<string>(),seen=new Map<string,string>(),spawns=new Map<string,string>();
+ const open=new Map<string,any>(),closed=new Map<string,any[]>();
+ for(const {method,params:p} of events){
+   const thread=p?.threadId;
+   if(method==='turn/started'){
+     const turn=p.turn;
+     if(!thread||seen.has(thread)||!turn?.id||turn.status!=='inProgress'||turn.rootTurnId!==turnId||
+       (thread===root?turn.id!==turnId:!spawns.has(thread))||[...seen.values()].includes(turn.id))fail();
+     seen.set(thread,turn.id);closed.set(thread,[]);continue;
+   }
+   if(!seen.has(thread)||seen.get(thread)!==p.turnId)fail();
+   if(method==='item/commandExecution/terminalInteraction'){
+     const start=open.get(p.itemId);
+     if(start?.threadId!==thread||start.item.type!=='commandExecution'||start.item.processId!==p.processId||p.stdin!=='')fail();
+     continue;
+   }
+   const item=p.item;
+   if(typeof item?.id!=='string'||!item.id||!['reasoning','commandExecution','subAgentActivity',
+       ...(thread===root?['userMessage','agentMessage']:[])].includes(item.type)||item.phase==='final_answer')fail();
+   if(method==='item/started'){
+     if(ids.has(item.id)||item.completedAtMs!==null||!Number.isSafeInteger(item.startedAtMs))fail();
+     ids.add(item.id);open.set(item.id,p);continue;
+   }
+   const start=open.get(item.id),initial=start?.item;
+   if(start?.threadId!==thread||item.type!==initial.type||item.startedAtMs!==initial.startedAtMs||
+      !Number.isSafeInteger(item.completedAtMs)||item.completedAtMs<initial.startedAtMs)fail();
+   if(item.type==='commandExecution'&&(!item.command||item.cwd!==binding.workspace||initial.status!=='inProgress'||
+      initial.exitCode!==null||!['command','cwd','processId','source'].every(k=>initial[k]===item[k])||
+      !['completed','failed'].includes(item.status)||!Number.isSafeInteger(item.exitCode)))fail();
+   if(item.type==='subAgentActivity'){
+     if(!isDeepStrictEqual({...item,completedAtMs:null},initial))fail();
+     if(thread===root&&item.kind==='interacted'){
+       if(!seen.has(item.agentThreadId)||!spawns.has(item.agentThreadId)||spawns.get(item.agentThreadId)!==item.agentPath)fail();
+     }else if(thread===root){
+       if(item.kind!=='started'||typeof item.agentThreadId!=='string'||!item.agentThreadId||
+          item.agentThreadId===root||spawns.has(item.agentThreadId)||!/^\/root\/[^/]+$/.test(item.agentPath)||
+          [...spawns.values()].includes(item.agentPath))fail();
+       spawns.set(item.agentThreadId,item.agentPath);
+     }else if(item.kind!=='interacted'||item.agentThreadId!==root||item.agentPath!=='/root')fail();
+   }
+   open.delete(item.id);closed.get(thread)!.push(item);
+ }
+ const unfinished=[...open.values()][0],last=unfinished?.item,exitMs=Date.parse(exitAt),lastEventMs=received.at(-1)?.emittedAtMs;
+ if(!spawns.size||seen.size!==spawns.size+1||received.some(e=>e.params?.threadId&&!seen.has(e.params.threadId))||
+    open.size>1||last&&(
+    unfinished.threadId!==root||last.type!=='commandExecution'||last.status!=='inProgress'||last.exitCode!==null||
+    !last.command||last.cwd!==binding.workspace||last.source!=='unifiedExecStartup'||!/^\d+$/.test(last.processId)||
+    !Number.isSafeInteger(lastEventMs)||lastEventMs<last.startedAtMs||!Number.isSafeInteger(exitMs)||lastEventMs>=exitMs))fail();
+ const digest=(threadId:string)=>({threadId,turnId:seen.get(threadId)!,sha256:hash(canonical(closed.get(threadId)!))});
+ return {root:digest(root),children:[...spawns].map(([id,path])=>({...digest(id),path})),
+   tail:last?{id:last.id,command:last.command,processId:last.processId,startedAtMs:last.startedAtMs,lastEventMs,exitMs}:undefined};
+}
+
+// In a later verification turn Codex may consult an existing child. It
+// finishes independently before the parent can lose its connection. Keep
+// the parent's interruption separate from each completed investigation.
+function priorChildItems(items:any[]){
+ return items.map(item=>{
+   if(item.type!=='commandExecution')return item;
+   // Older command output previews may be shortened by thread/read. The
+   // prior reports are sealed separately. Match command identity and outcome.
+   const {aggregatedOutput,...record}=item;
+   return record;
+ });
+}
+export function delegatedReviewHistory(binding:ResultBinding,received:any[],exitAt:string){
+ const root=binding.threadId,turnId=binding.turnIds.at(-1)!;
+ const start=received.findLastIndex(row=>row.method==='turn/started'&&row.params?.threadId===root);
+ const items=received.slice(start);
+ if(!items.some(e=>e.params?.item?.type==='subAgentActivity'||e.params?.threadId&&e.params.threadId!==root))return;
+ const fail=():never=>{throw Error('formal_exchange_interruption_unconfirmed');};
+ const endMs=Date.parse(exitAt);
+ if(start<0||binding.role!=='reviewer'||!binding.nativeResumeReplyId||binding.candidate.kind!=='github-pr'||
+    !binding.formalMaterialPaging||binding.turnIds.length<2||!Number.isSafeInteger(endMs)||
+    !isDeepStrictEqual(received.filter(e=>e.method==='turn/started'&&e.params?.threadId===root).map(e=>e.params.turn.id),binding.turnIds)||
+    !isDeepStrictEqual(received.filter(e=>e.method==='turn/completed'&&e.params?.threadId===root)
+      .map(e=>[e.params.turn.id,e.params.turn.status]),binding.turnIds.slice(0,-1).map(id=>[id,'completed'])))return fail();
+ // Earlier replies seal their own prefixes. No child can finish in
+ // the gap between one sealed parent turn and the next turn's start.
+ let active:string|undefined;
+ for(const {method,params} of received){
+   if(method==='turn/started'&&params?.threadId===binding.threadId)active=params.turn.id;
+   if(method!=='turn/completed')continue;
+   if(params?.threadId===binding.threadId)active=undefined;
+   else if(!active||params?.turn?.rootTurnId!==active)fail();
+ }
+ const seen=new Map<string,string>(),calls=new Map<string,any>(),ids=new Set<string>();
+ const spawned=new Set<string>();
+ const prior=received.slice(0,start);
+ const complete=new Map<string,any[]>(),children=new Map<string,string>(),ended=new Set<string>(),reported=new Set<string>();
+ for(const e of items){
+   const p=e.params,thread=p?.threadId;
+   if(e.method&&Object.hasOwn(e,'id'))fail();
+   if(e.method==='error'){
+     if(thread!==root||p.turnId!==turnId||p.willRetry!==true||
+        !p.error?.codexErrorInfo?.responseStreamDisconnected)fail();
+     continue;
+   }
+   if(e.method==='turn/started'){
+     const turn=p.turn;
+     if(!thread||seen.has(thread)||!turn?.id||turn.status!=='inProgress'||turn.rootTurnId!==turnId||
+        (thread===root?turn.id!==turnId:!children.has(thread))||[...seen.values()].includes(turn.id))fail();
+     seen.set(thread,turn.id);complete.set(thread,[]);continue;
+   }
+   if(e.method==='turn/completed'){
+     const t=p.turn,finals=complete.get(thread)?.filter(i=>i.type==='agentMessage'&&i.phase==='final_answer');
+     if(thread===root||!seen.has(thread)||seen.get(thread)!==t?.id||ended.has(thread)||t.rootTurnId!==turnId||
+        t.status!=='completed'||t.error!==null||finals?.length!==1||!isDeepStrictEqual(t.items,finals)||
+        [...calls.values()].some(x=>x.threadId===thread))fail();
+     ended.add(thread);continue;
+   }
+   if(!['item/started','item/completed','item/commandExecution/terminalInteraction'].includes(e.method)){
+     if(thread&&thread!==root&&!children.has(thread)){
+       // A finished child from the preceding turn may unload while a
+       // new one starts. It cannot start another turn via this notice.
+       if(e.method!=='thread/status/changed'||!isDeepStrictEqual(p,{threadId:thread,status:{type:'notLoaded'}})||
+          !prior.some(v=>v.method==='turn/completed'&&v.params.threadId===thread&&v.params.turn.status==='completed')||
+          !prior.some(v=>v.method==='item/completed'&&v.params.threadId===root&&
+            v.params.item.type==='subAgentActivity'&&v.params.item.kind==='completed'&&v.params.item.agentThreadId===thread))fail();
+     }
+     continue;
+   }
+   if(!seen.has(thread)||seen.get(thread)!==p.turnId||ended.has(thread))fail();
+   if(e.method==='item/commandExecution/terminalInteraction'){
+     const call=calls.get(p.itemId);
+     if(call?.threadId!==thread||call.item.type!=='commandExecution'||call.item.processId!==p.processId||p.stdin!=='')fail();
+     continue;
+   }
+   const item=p.item;
+   if(!item?.id||typeof item.id!=='string'||!['agentMessage','reasoning','commandExecution','subAgentActivity',
+       ...(thread===root?['userMessage','contextCompaction']:[])].includes(item.type)||thread===root&&item.phase==='final_answer')fail();
+   if(e.method==='item/started'){
+     if(ids.has(item.id)||item.completedAtMs!==null||!Number.isSafeInteger(item.startedAtMs)||item.startedAtMs>endMs)fail();
+     ids.add(item.id);calls.set(item.id,p);continue;
+   }
+   const before=calls.get(item.id),initial=before?.item;
+   if(before?.threadId!==thread||item.type!==initial.type||item.startedAtMs!==initial.startedAtMs||
+      !Number.isSafeInteger(item.completedAtMs)||item.completedAtMs<item.startedAtMs||item.completedAtMs>endMs)fail();
+   if(item.type==='commandExecution'&&(!item.command||item.cwd!==binding.workspace||initial.status!=='inProgress'||
+      initial.exitCode!==null||!['command','cwd','processId','source'].every(k=>initial[k]===item[k])||
+      !['completed','failed'].includes(item.status)||!Number.isSafeInteger(item.exitCode)||(item.status==='completed')!==(item.exitCode===0)))fail();
+   if(item.type==='subAgentActivity'){
+     const id=item.agentThreadId,path=item.agentPath;
+     if(!isDeepStrictEqual({...item,completedAtMs:null},initial))fail();
+     if(thread!==root){
+       if(item.kind!=='interacted'||id!==root||path!=='/root')fail();
+     }else if(item.kind==='completed'){
+       if(!ended.has(id)||children.get(id)!==path||reported.has(id))fail();
+       reported.add(id);
+     }else{
+       if(!['interacted','started'].includes(item.kind)||typeof id!=='string'||!id||id===root||children.has(id)||
+          !/^\/root\/[^/]+$/.test(path)||[...children.values()].includes(path))fail();
+       if(item.kind==='started')spawned.add(id);
+       children.set(id,path);
+     }
+   }
+   calls.delete(item.id);complete.get(thread)!.push(item);
+ }
+ if(!children.size||reported.size!==children.size||calls.size>1)return fail();
+ // The client can close between a command's last output and its terminal
+ // event. The provider must independently prove that exact final command
+ // failed before the client exited. Never infer success from partial output.
+ const open=[...calls.values()][0],last=open?.item;
+ let tail;
+ if(last){
+   if(open.threadId!==root)fail();
+   if(last.type==='commandExecution'){
+     const final=items.at(-1),lastEventMs=final?.emittedAtMs;
+     const deltas=items.filter(e=>e.method==='item/commandExecution/outputDelta'&&e.params.itemId===last.id);
+     if(last.status!=='inProgress'||last.exitCode!==null||!last.command||last.cwd!==binding.workspace||
+        last.source!=='unifiedExecStartup'||!/^\d+$/.test(last.processId)||
+        !Number.isSafeInteger(lastEventMs)||lastEventMs<last.startedAtMs||lastEventMs>=endMs||
+        !deltas.length||deltas.at(-1)!==final||deltas.some(e=>e.params.threadId!==root||
+          e.params.turnId!==turnId||typeof e.params.delta!=='string'||e.emittedAtMs<last.startedAtMs))fail();
+     tail={id:last.id,command:last.command,processId:last.processId,startedAtMs:last.startedAtMs,
+       lastEventMs,exitMs:endMs,outputSha256:hash(deltas.map(e=>e.params.delta).join(''))};
+   }else if(last.type!=='reasoning')fail();
+ }
+ const digest=(threadId:string)=>({threadId,turnId:seen.get(threadId)!,sha256:hash(canonical(complete.get(threadId)!))});
+ const previous=[...children].map(([id,path])=>{
+   const starts=prior.filter(e=>e.method==='item/completed'&&e.params.threadId===root&&
+      e.params.item.type==='subAgentActivity'&&e.params.item.kind==='started'&&e.params.item.agentThreadId===id);
+   const turns=prior.filter(e=>e.method==='turn/started'&&e.params.threadId===id).map(e=>e.params.turn);
+   const terminals=prior.filter(e=>e.method==='turn/completed'&&e.params.threadId===id).map(e=>e.params.turn);
+   if(spawned.has(id)){
+     if(starts.length||turns.length||terminals.length||prior.some(e=>e.params?.threadId===id))fail();
+     return [];
+   }
+   if(starts.length!==1||starts[0].params.item.agentPath!==path||!turns.length||turns.length!==terminals.length||
+      turns[0].rootTurnId!==starts[0].params.turnId)fail();
+   return turns.map((t,i)=>{
+     const rows=prior.filter(e=>e.method==='item/completed'&&e.params.threadId===id&&e.params.turnId===t.id).map(e=>e.params.item);
+     if(!binding.turnIds.slice(0,-1).includes(t.rootTurnId)||terminals[i].id!==t.id||terminals[i].status!=='completed'||terminals[i].error!==null||
+        terminals[i].rootTurnId!==t.rootTurnId||!isDeepStrictEqual(rows.filter(x=>x.type==='agentMessage'&&x.phase==='final_answer'),terminals[i].items))fail();
+     return {turnId:t.id,parent:t.rootTurnId,sha256:hash(canonical(priorChildItems(rows)))};
+   });
+ });
+ return {delegated:true as const,completed:previous,root:digest(root),
+   children:[...children].map(([id,path])=>({...digest(id),path})),tail};
+}
+
+export function verifyInterruptedReviewAgents(binding:ResultBinding,agents:ReturnType<typeof interruptedReviewAgents|typeof delegatedReviewHistory>,
+  thread:any,children:any[]){
+ const invalid=():never=>{throw Error('native_resume_history_changed_or_active');};
+ if(!agents){if(children.length)invalid();return;}
+ const {root,tail}=agents,turn=thread?.turns?.at(-1);
+ const delegated='delegated' in agents&&agents.delegated;
+ if(!sameOwnedThread(thread,binding)||!['idle','notLoaded'].includes(thread.status?.type)||
+    children.length!==agents.children.length||!Array.isArray(thread.turns)||
+    (delegated?!binding.nativeResumeReplyId||!isDeepStrictEqual(thread.turns.slice(-binding.turnIds.length)
+       .map((t:any)=>[t.id,t.status]),binding.turnIds.map(id=>[id,id===root.turnId?'interrupted':'completed'])):
+      binding.nativeResumeReplyId===undefined?thread.turns.length!==1:
+      thread.turns.length<2||thread.turns.some((t:any)=>t.status!=='interrupted')))invalid();
+ const matches=(turn:any,expected:typeof root,hasTail=false)=>turn?.status==='interrupted'&&turn.itemsView==='full'&&
+   turn.id===expected.turnId&&turn.rootTurnId===root.turnId&&Array.isArray(turn.items)&&
+   hash(canonical(hasTail?turn.items.slice(0,-1):turn.items))===expected.sha256;
+ if(!matches(turn,root,!!tail))invalid();
+ if(tail){
+   const item=turn.items.at(-1);
+   if(item?.type!=='commandExecution'||item.id!==tail.id||item.command!==tail.command||item.cwd!==binding.workspace||
+      item.processId!==tail.processId||item.source!=='unifiedExecStartup'||item.startedAtMs!==tail.startedAtMs||
+      item.status!=='failed'||item.exitCode!==-1||!Number.isSafeInteger(item.completedAtMs)||
+      item.completedAtMs<tail.lastEventMs||item.completedAtMs>tail.exitMs||
+      'outputSha256' in tail&&(typeof item.aggregatedOutput!=='string'||hash(item.aggregatedOutput)!==tail.outputSha256))invalid();
+ }
+ for(const [i,child] of agents.children.entries()){
+   const t=children[i],spawn=t?.source?.subAgent?.thread_spawn;
+   if(t?.id!==child.threadId||t.sessionId!==child.threadId||t.cwd!==binding.workspace||t.ephemeral!==false||
+      t.cliVersion!==thread.cliVersion||t.modelProvider!==thread.modelProvider||t.parentThreadId!==root.threadId||
+      (delegated&&agents.completed[i]!.length?t.forkedFromId!==null:t.forkedFromId!==root.threadId)||spawn?.parent_thread_id!==root.threadId||spawn.depth!==1||spawn.agent_path!==child.path||
+      !['idle','notLoaded'].includes(t.status?.type)||!Array.isArray(t.turns))invalid();
+   if(delegated){
+     const prior=agents.completed[i]!,last=t.turns.at(-1);
+     if(t.turns.length!==prior.length+1||t.turns.some((x:any)=>x.error!==null)||last.status!=='completed'||last.itemsView!=='full'||
+        last.id!==child.turnId||last.rootTurnId!==root.turnId||!Array.isArray(last.items)||
+        hash(canonical(last.items))!==child.sha256||prior.some((expected,k)=>{
+          const earlier=t.turns[k];
+          return earlier.status!=='completed'||earlier.id!==expected.turnId||earlier.rootTurnId!==expected.parent||
+            earlier.itemsView!=='full'||!Array.isArray(earlier.items)||hash(canonical(priorChildItems(earlier.items)))!==expected.sha256;
+        }))invalid();
+   }else if(t.turns.length!==1||!matches(t.turns[0],child))invalid();
+ }
+}
 
 function requireRepairContinuation(previous:FormalMessage|undefined,text:string,candidate:Candidate,schema:unknown){
  const envelope=JSON.parse(text),task=envelope.taskAndEvidence;
@@ -976,6 +1246,24 @@ function requireRepairContinuation(previous:FormalMessage|undefined,text:string,
     !isDeepStrictEqual(task.responseShape,original.taskAndEvidence.responseShape)||
     canonical(task.responseShape)!==canonical(schema))throw Error('formal_exchange_interruption_unconfirmed');
  return previous.repairInputSha256;
+}
+
+// An initial review can lose its authority observation more than once.
+// The logical input stays fixed. Only the predecessor turn moves forward.
+function checkContinuedInitial(messages:FormalMessage[],params:any,binding:ResultBinding){
+ const first=messages[0],last=messages.at(-1);
+ if(!first||!last||messages.some(m=>m.final!==null))return;
+ const original=JSON.parse(first.input),initial=original.taskAndEvidence;
+ if(initial?.phase!=='independent-initial')return;
+ const envelope=JSON.parse(params.input[0].text),task=envelope.taskAndEvidence;
+ const {requirementsSha256,...coordinates}=initial.material.candidate;
+ if(task?.phase!=='continue-interrupted-initial'||task.previousTurnId!==last.turnId||
+    task.originalInputSha256!==hash(first.input)||!isDeepStrictEqual(envelope.rolePolicy,original.rolePolicy)||
+    !isDeepStrictEqual(task.acceptanceScope,initial.acceptanceScope)||!isDeepStrictEqual(task.material?.candidate,initial.material.candidate)||
+    canonical({kind:'github-pr',...coordinates})!==canonical(binding.candidate)||
+    task.material.sha256!==binding.inputManifestSha256||initial.material.sha256!==binding.inputManifestSha256||
+    !isDeepStrictEqual(task.responseShape,initial.responseShape)||canonical(params.outputSchema)!==canonical(task.responseShape))
+   throw Error('formal_exchange_interruption_unconfirmed');
 }
 
 function repairCompactions(events:any[]){
@@ -1053,7 +1341,7 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
  if(!sameNativeRoute(settings,binding.role)||settings.workspace!==binding.workspace||link&&!previous)fail();
  const pairs=await value('reconciled-tools.json');
  const {ended,declined}=closedReviewCommands(binding,raw,sent,received,pairs);
- const parsed=parseCodexResult(raw,binding,pairs),count=binding.turnIds.length,inputs=await value('inputs.json');
+ const parsed=parseCodexResult(raw,binding,pairs,{formalInputs:formalEchoInputs(sent)}),count=binding.turnIds.length,inputs=await value('inputs.json');
  const last=parsed.turns.at(-1),turnId=binding.turnIds.at(-1)!;
  if(!count||turns.length!==count||parsed.turns.length!==count||parsed.status!=='unknown'||!last?.started||
     parsed.gaps.length||parsed.waiting.length||last.final||last.terminal||inputs.length!==count||
@@ -1097,9 +1385,17 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
      }
    }
    const events=received.filter(e=>e.params?.threadId===binding.threadId&&e.params?.turnId===turnId);
+   const continuedInitial=task?.phase==='continue-interrupted-initial';
+   if(continuedInitial&&(!link?.before||link.writerRefusal||count!==1||prior?.status!=='interrupted'||!previous?.length||
+      previous.some(m=>m.final!==null)||JSON.parse(previous[0]!.input).taskAndEvidence?.phase!=='independent-initial'||
+      settings.model!==prior.model||settings.modelProvider!==prior.modelProvider))fail();
+   const agents=(!link||continuedInitial)&&!truncated&&count===1?interruptedReviewAgents(binding,received,exit.at):
+     link&&!repair&&!truncated&&count>1&&task?.verificationFocus&&task?.batch&&task?.other?
+       delegatedReviewHistory(binding,received,exit.at):undefined;
    const starts=events.filter(e=>e.method==='item/started').map(e=>e.params.item);
    const answers=starts.filter(a=>a.type==='agentMessage'&&a.phase==='final_answer');
-   if((truncated?answers.length!==1:answers.length>1)||starts.some(a=>!['userMessage','agentMessage','commandExecution','reasoning','contextCompaction'].includes(a.type)))fail();
+   if((truncated?answers.length!==1:answers.length>1)||starts.some(a=>!(agents&&a.type==='subAgentActivity')&&
+      !['userMessage','agentMessage','commandExecution','reasoning','contextCompaction'].includes(a.type)))fail();
    // On loss of current authority a stream can stop mid-response. Keep
    // the bytes in the sealed transcript. A completed JSON value, a second
    // item or a final in either provider history cannot pass as a fragment.
@@ -1117,7 +1413,7 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
    const commands:FormalCommand[]=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command,declinedIn:declined.get(id)}));
    const compactions=repair?repairCompactions(events):undefined;
    const localEnds=events.filter(e=>e.method==='item/completed'&&e.params.item.type==='commandExecution');
-   const lostTail=continuation&&sourceInterrupted&&!pairs.length&&
+   const lostTail=!!agents?.tail||(continuedInitial||continuation&&sourceInterrupted)&&!pairs.length&&
      binding.sourceKind==='native_capture'&&localEnds.length===commands.length-1;
    if(repair&&!lostTail&&localEnds.length!==commands.length)fail();
    // A sleep can cut the local wire before the original command's exit.
@@ -1141,7 +1437,7 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
         if(!terminal.length)return !first||!!c.declinedIn;
         if(terminal.length!==1||terminal[0].params.item.type!=='commandExecution'||
            terminal[0].params.item.command!==c.command||!ended(terminal[0].params.item,turnId))return true;
-        if(repair&&!c.declinedIn){
+        if((repair||agents||continuedInitial)&&!c.declinedIn){
           const start=events.find(e=>e.method==='item/started'&&e.params.item.id===c.id);
           const {cwd,status,exitCode}=terminal[0].params.item;
           if(typeof cwd!=='string'||!cwd||start?.params.item.cwd!==cwd||events.indexOf(start)>=events.indexOf(terminal[0]))return true;
@@ -1150,7 +1446,8 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
         return false;
       }))fail();
    if(lostTail&&commands.filter(c=>c.requireFailedTail).length!==1)fail();
-   messages.push({turnId,input:text,final:null,interruptedAnswer,commands,...(repair?{repairInputSha256,compactions}:{})});
+   messages.push({turnId,input:text,final:null,interruptedAnswer,commands,...(agents?{agents}:{}),
+     ...(repair?{repairInputSha256,compactions}:{})});
  }
  return {binding,executable:launch.command,model:settings.model,modelProvider:settings.modelProvider,status:'interrupted',previousMessages:messages,
    proofSha256:hash(canonical([prior?.proofSha256??null,status,process,exit,stop,binding]))};
@@ -1185,7 +1482,7 @@ export async function interruptedReviewPage(directory:string,use:ThreadUse):Prom
  const sent=frames(stdin),received=frames(raw),turns=sent.filter(f=>f.method==='turn/start');
  const pairs=await value('reconciled-tools.json');
  const {declined}=closedReviewCommands(binding,raw,sent,received,pairs);
- const parsed=parseCodexResult(raw,binding,pairs);
+ const parsed=parseCodexResult(raw,binding,pairs,{formalInputs:formalEchoInputs(sent)});
  await verifyCapturedImplementationResume(directory,binding,sent,raw);
  const inputs=await value('inputs.json'),intent=await value('turn-1-intent.json'),text=inputs[0]?.input;
  const turnId=binding.turnIds[0]!;
@@ -1209,9 +1506,75 @@ export async function interruptedReviewPage(directory:string,use:ThreadUse):Prom
 }
 // A closed review is only reusable with its full terminal capture. Each
 // resumed transport contributes its own exact inputs and the checked prefix.
+// Earlier parsers rejected the client's own large prompt echo before looking
+// at the terminal response. Recover only a completed, read-only scope turn.
+// Never create a replacement completion receipt in the original capture.
+const scopeEchoFailure='controlled_result_not_final:result_frame_limit';
+export type RecoveredScope={binding:ResultBinding;turnId:string;report:ReturnType<typeof validateScopeReport>;
+  input:{input:string;schema:unknown;subjectCandidate:Candidate};originals:Record<string,Buffer>};
+export async function readRecoveredScope(directory:string,use:ThreadUse){
+ const invalid=():never=>{throw Error('formal_repair_scope_unverified');};
+ await checkCapture(directory);
+ const originals:Record<string,Buffer>={};
+ const files=[...nativeProjectTurnCaptureFiles,'implementation-resume.json','native-boundary-failure.json','exit.json','capture-status.json'];
+ const read=(name:string)=>regular(join(directory,name),reviewFileBytes(name,nativeCaptureFileLimit));
+ let total=0;
+ for(const name of files){
+   const bytes=await read(name);
+   if((total+=bytes.length)>nativeTurnCaptureLimit+reviewExtraBytes)invalid();
+   originals[name]=bytes;
+ }
+ const json=(name:string)=>JSON.parse(originals[name]!.toString());
+ const binding:ResultBinding=json('binding.json'),settings=json('native-project.json'),launch=json('launch.json'),exit=json('exit.json');
+ const ids=binding.turnIds,project=binding.candidate,reason=json('native-boundary-failure.json');
+ if(!binding.formalMaterialPaging||binding.role!=='reviewer'||project.kind!=='github-pr'||!ids.length||
+    !binding.nativeResumeReplyId||!directory.startsWith(binding.run+'/')||!reviewCaptureDirectory.test(directory.slice(binding.run.length+1))||
+    !sameNativeRoute(settings,binding.role)||settings.workspace!==binding.workspace||launch.cwd!==binding.workspace||
+    !await originalProcessEnded(directory,json('process.json').pid,use)||exit.code!==0||exit.signal!==null||
+    !Number.isFinite(Date.parse(exit.at))||canonical(reason)!==canonical({reason:scopeEchoFailure,stage:'turn_rejected',turnIds:ids})||
+    await exists(join(directory,'completed.json'))||await exists(join(directory,'native-cyber-refusal.json'))||
+    await exists(join(directory,'turn-'+ids.length+'-final.json'))||await exists(join(directory,'turn-'+(ids.length+1)+'-intent.json')))invalid();
+ const stdin=originals['stdin.ndjson']!,raw=originals['stdout.ndjson']!,pairs=json('reconciled-tools.json');
+ const frames=(bytes:Buffer)=>{if(bytes.at(-1)!==10)invalid();return bytes.toString().trimEnd().split('\n').map(line=>JSON.parse(line));};
+ const sent=frames(stdin),prompts=sent.filter(m=>m.method==='turn/start'),inputs=json('inputs.json'),input=inputs.at(-1);
+ const envelope=JSON.parse(input.input),body=envelope.taskAndEvidence,status=json('capture-status.json');
+ if(status.status!=='complete'||status.failure!==null||hash(stdin)!==status.files['stdin.ndjson']||
+    hash(raw)!==status.files['stdout.ndjson']||prompts.length!==ids.length||inputs.length!==ids.length||!isDeepStrictEqual(input.schema,verifiedScopeSchema)||
+    body?.stage!=='repair-scope'||envelope.rolePolicy?.source!=='adopted_workflow'||
+    binding.promptSha256!==hash(JSON.stringify({system:envelope.rolePolicy.text,inputs}))||
+    !isDeepStrictEqual(canonicalReplies(sent,raw,pairs,true),canonicalReplies(json('expected-requests.json'),raw,pairs,false))||
+    pairs.some((x:ReconciledToolCall)=>!sent.some(m=>isDeepStrictEqual(m,x.response))))invalid();
+ // Prove that the old limit was the actual failure. The corrected parser
+ // must then account for the same bytes with no other exception.
+ if(canonical(parseCodexResult(raw,binding,pairs).gaps)!==canonical(['result_frame_limit']))invalid();
+ const parsed=parseCodexResult(raw,binding,pairs,{formalInputs:formalEchoInputs(sent)});
+ if(parsed.status!=='final_observed'||parsed.turns.length!==ids.length)invalid();
+ for(const [i,turn] of parsed.turns.entries()){
+   const expected=inputs[i],p=prompts[i].params;
+   if(turn.id!==ids[i]||!turn.final||turn.terminal!=='completed'||p.threadId!==binding.threadId||
+      !isDeepStrictEqual(p.input,[{type:'text',text:expected.input}])||!isDeepStrictEqual(expected.subjectCandidate,project)||
+      !isDeepStrictEqual(p.outputSchema,expected.schema))return invalid();
+   const report=JSON.parse(turn.final.text);
+   validateNativeReport(report,project,expected.schema);
+   const intent=JSON.parse((await read('turn-'+(i+1)+'-intent.json')).toString());
+   if(!isDeepStrictEqual(intent,{status:'send_registered',subjectCandidate:project,inputSha256:hash(expected.input)}))invalid();
+   if(i<ids.length-1&&!isDeepStrictEqual(JSON.parse((await read('turn-'+(i+1)+'-final.json')).toString()),
+      {turnId:turn.id,subjectCandidate:project,final:turn.final,report}))invalid();
+ }
+ const turn=parsed.turns.at(-1)!,report=validateScopeReport(JSON.parse(turn.final!.text),project.H);
+ const received=frames(raw),terminal=received.filter(e=>e.method==='turn/completed'&&e.params.threadId===binding.threadId&&e.params.turn?.id===turn.id);
+ const answer=(item:any)=>item.type==='agentMessage'&&item.phase==='final_answer';
+ const finals=received.filter(e=>e.method==='item/completed'&&e.params.threadId===binding.threadId&&e.params.turnId===turn.id&&answer(e.params.item));
+ if(terminal.length!==1||terminal[0].params.turn.status!=='completed'||finals.length!==1||
+    !isDeepStrictEqual(terminal[0].params.turn.items.filter(answer),[finals[0].params.item])||
+    finals[0].params.item.text!==turn.final!.text)invalid();
+ const prior=await capturedResumeSource(directory,binding,sent,raw,use);
+ if(!('previousMessages' in prior)||!prior.previousMessages)invalid();
+ return {binding,turnId:turn.id,report,input,originals,parsed,prior};
+}
 export async function closedFormalReviewThread(directory:string,use:ThreadUse):Promise<{
  binding:ResultBinding;executable:string;model:string;modelProvider:string;status:'completed';
- previousMessages:FormalMessage[];proofSha256:string;
+ previousMessages:FormalMessage[];proofSha256:string;recoveredScope?:RecoveredScope;
 }>{
  const read=(name:string)=>regular(join(directory,name),reviewFileBytes(name,nativeCaptureFileLimit));
  const json=async(name:string)=>JSON.parse((await read(name)).toString());
@@ -1220,13 +1583,22 @@ export async function closedFormalReviewThread(directory:string,use:ThreadUse):P
  if(binding.role!=='reviewer'||binding.candidate.kind!=='github-pr'||!binding.formalMaterialPaging||
     !directory.startsWith(binding.run+'/')||!reviewCaptureDirectory.test(directory.slice(binding.run.length+1))||
     !binding.turnIds.length||!sameNativeRoute(settings,binding.role)||settings.workspace!==binding.workspace||
-    launch.cwd!==binding.workspace||await exists(join(directory,'native-boundary-failure.json'))||
+    launch.cwd!==binding.workspace||
     !await originalProcessEnded(directory,proc.pid,use))throw new Error('formal_resume_original_changed');
- const completed=await readRepairSession(directory),inputs=await json('inputs.json');
- const stdout=await read('stdout.ndjson'),stdin=await read('stdin.ndjson');
+ const recovered=await exists(join(directory,'native-boundary-failure.json'))?await readRecoveredScope(directory,use):undefined;
+ // The contract and the previous messages must come from the same
+ // verified resume link. Do not recursively traverse it a second time.
+ let ancestor:Awaited<ReturnType<typeof capturedResumeSource>>|undefined;
+ const completed=recovered?.parsed??await checkedRepairSession(directory,false,false,undefined,
+    {use,retain:result=>{ancestor=result;}});
+ const inputs=recovered?JSON.parse(recovered.originals['inputs.json']!.toString()):await json('inputs.json');
+ const stdout=recovered?.originals['stdout.ndjson']??await read('stdout.ndjson');
+ const stdin=recovered?.originals['stdin.ndjson']??await read('stdin.ndjson');
+ if(recovered&&!isDeepStrictEqual(binding,recovered.binding))throw Error('formal_resume_original_changed');
  const tx=stdin.toString().trim().split('\n').map(line=>JSON.parse(line));
  const prompts=tx.filter(row=>row.method==='turn/start');
- const prior=binding.nativeResumeReplyId!==undefined?await capturedResumeSource(directory,binding,tx,stdout,use):null;
+ const prior=recovered?.prior??ancestor;
+ if(binding.nativeResumeReplyId!==undefined&&!prior)throw Error('formal_resume_original_changed');
  const earlier=prior&&'previousMessages' in prior?prior.previousMessages:undefined;
  if(prior&&!earlier||prompts.length!==completed.turns.length||inputs.length!==prompts.length||
     prompts.length!==binding.turnIds.length)throw new Error('formal_resume_original_changed');
@@ -1237,15 +1609,21 @@ export async function closedFormalReviewThread(directory:string,use:ThreadUse):P
    return {turnId:t.id,input,final:t.final.text};
  });
  return {binding,executable:launch.command,model:settings.model,modelProvider:settings.modelProvider,status:'completed',
-   previousMessages:[...earlier??[],...messages],proofSha256:hash(canonical([prior?.proofSha256??null,binding,settings,
-     proc,launch,hash(stdin),hash(stdout),hash(await read('completed.json')),hash(await read('exit.json'))]))};
+   ...(recovered?{recoveredScope:{binding:recovered.binding,turnId:recovered.turnId,report:recovered.report,
+      input:recovered.input,originals:recovered.originals}}:{}),
+   previousMessages:[...earlier??[],...messages],
+   proofSha256:hash(canonical([prior?.proofSha256??null,binding,settings,proc,launch,hash(stdin),hash(stdout),
+     recovered?Object.entries(recovered.originals).map(([name,bytes])=>[name,hash(bytes)]):hash(await read('completed.json')),
+     hash(await read('exit.json'))]))};
 }
 async function completedNativeThread(directory:string,role:ResultBinding['role'],use:ThreadUse,expected?:CodexApiAccount){
   const bytes=await regular(join(directory,'binding.json'));
   const binding:ResultBinding=JSON.parse(bytes.toString());
   const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
   if(role==='reviewer'&&binding.role===role&&binding.candidate.kind==='github-pr'){
-    if(await exists(join(directory,'completed.json')))return closedFormalReviewThread(directory,use);
+    if(await exists(join(directory,'completed.json'))||await exists(join(directory,'native-boundary-failure.json'))&&
+       JSON.parse((await regular(join(directory,'native-boundary-failure.json'))).toString()).reason===scopeEchoFailure)
+      return closedFormalReviewThread(directory,use);
     if(binding.nativeResumeReplyId!==undefined||await exists(join(directory,'native-boundary-failure.json'))&&
        JSON.parse((await regular(join(directory,'native-boundary-failure.json'))).toString()).reason!=='formal_live_source_incomplete')
       return interruptedReviewPage(directory,use);
@@ -1259,7 +1637,7 @@ async function completedNativeThread(directory:string,role:ResultBinding['role']
     const decode=(b:Buffer)=>JSON.parse(b.toString());
     const ended=decode(exit!),route=decode(settings!),boundary=decode(blocked!),pairs=decode(tools!);
     const sent=input!.toString().trim().split('\n').map(line=>JSON.parse(line)),turns=sent.filter(frame=>frame.method==='turn/start');
-    const parsed=parseCodexResult(output!,binding,pairs);
+    const parsed=parseCodexResult(output!,binding,pairs,{formalInputs:formalEchoInputs(sent)});
     if(ended.code!==0||ended.signal!==null||!sameNativeRoute(route,role)||route.workspace!==binding.workspace||
        boundary.reason!=='formal_live_source_incomplete'||boundary.stage!=='turn_rejected'||
        canonical(boundary.turnIds)!==canonical(binding.turnIds)||turns.length!==binding.turnIds.length||
@@ -1338,14 +1716,20 @@ export async function verifyInterruptedIssueReview(source:InterruptedImplementat
   await interruptedImplementationThread(source,readingReviewHistory()?'history':'resume');
 }
 export function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted';interruptedReviewTurn?:string;
-    previousMessages?:FormalMessage[]},workspace:string,before?:any){
+    previousMessages?:FormalMessage[]},workspace:string,before?:any,children:any[]=[]){
   const expected=original.interruptedReviewTurn?[[original.interruptedReviewTurn,'interrupted']]:[];
+  const pending=original.previousMessages?.at(-1)?.agents;
+  if(pending||children.length)verifyInterruptedReviewAgents(original.binding,pending,thread,children);
   if(original.previousMessages){
     for(const m of original.previousMessages)expected.push([m.turnId,m.final===null?'interrupted':'completed']);
   }else for(const id of original.binding.turnIds)expected.push([id,original.status]);
   if(original.previousMessages?.some((previous,i)=>{
     const items=thread?.turns?.[i]?.items;
     if(!Array.isArray(items))return true;
+    // Each resumed transport seals both child reads and the parent's last
+    // item, including an interrupted command missing from its local stream.
+    if(previous.agents&&previous.agents!==pending&&(thread.turns[i].rootTurnId!==previous.turnId||
+       thread.turns[i].itemsView!=='full'||hash(canonical(items))!==previous.checkedItemsSha256))return true;
     if(previous.repairInputSha256&&!['idle','notLoaded'].includes(thread.status?.type))return true;
     const users=items.filter(item=>item.type==='userMessage'),finals=items.filter(item=>item.type==='agentMessage'&&item.phase==='final_answer');
     if(previous.compactions&&!isDeepStrictEqual(previous.compactions,items.filter(item=>item.type==='contextCompaction')
@@ -1362,7 +1746,8 @@ export function verifyImplementationHistory(thread:any,original:{binding:ResultB
     return users.length!==1||users[0].content?.length!==1||users[0].content[0].text!==previous.input||
       (previous.final!==null?finals.length!==1||finals[0].text!==previous.final:
         (previous.interruptedAnswer?finals.length!==1||finals[0].text!==previous.interruptedAnswer:finals.length!==0)||!previous.commands||
-        items.some(item=>!['userMessage','agentMessage','reasoning','commandExecution','contextCompaction'].includes(item.type))||
+        items.some(item=>!(previous.agents&&item.type==='subAgentActivity')&&
+          !['userMessage','agentMessage','reasoning','commandExecution','contextCompaction'].includes(item.type))||
         items.filter(item=>item.type==='commandExecution').length!==previous.commands.length||
         previous.commands.some(command=>!items.some(item=>item.type==='commandExecution'&&item.id===command.id&&
           item.command===command.command&&(command.declinedIn?
@@ -1430,9 +1815,13 @@ async function capturedResumeSource(directory:string,binding:ResultBinding,sent:
         requireRepairContinuation(original.previousMessages?.at(-1),first.input[0].text,binding.candidate,first.outputSchema);
       }
     }
-    await checkedWriterRefusal(link.source,binding.run,launch.command,link.writerRefusal,link.fixAccountCheck);
+    const checkRefusal=()=>checkedWriterRefusal(link.source,binding.run,launch.command,link.writerRefusal,link.fixAccountCheck);
+    if(use==='history'&&!link.fixAccountCheck)await readReviewHistory(checkRefusal);
+    else await checkRefusal();
   }
-  const probe=link.before!==undefined&&binding.candidate.kind==='github-pr'?await formalThreadProbe(directory,original.binding):null;
+  const childIds=reviewChildIds('previousMessages' in original?original.previousMessages:undefined);
+  const probe=link.before!==undefined&&binding.candidate.kind==='github-pr'?await formalThreadProbe(directory,original.binding,childIds):null;
+  const lookupIds=probe?[binding.threadId,...childIds]:[binding.threadId,binding.threadId];
   if(link.before!==undefined&&(!probe||probe.digest!==link.before||probe.command!==launch.command))
     throw new Error('formal_resume_original_changed');
   if(original.proofSha256!==link.proofSha256||!sameRun||original.executable!==launch.command||
@@ -1441,12 +1830,20 @@ async function capturedResumeSource(directory:string,binding:ResultBinding,sent:
      link.interruption?.sameSupplement===true&&binding.role!=='implementer'||
      sent.some(m=>m.method==='thread/start')||resumes.length!==1||resume.id!==binding.nativeResumeReplyId||
      resume.params?.threadId!==binding.threadId||resume.params?.cwd!==binding.workspace||resume.params?.excludeTurns!==true||
-     histories.length!==(probe?1:2)||!probe&&histories[0].id>=resume.id||histories.at(-1).id<=resume.id||
-     histories.some(m=>m.params?.threadId!==binding.threadId||m.params?.includeTurns!==true||reply(m.id).length!==1)||
+     histories.length!==lookupIds.length||!probe&&(childIds.length||histories[0].id>=resume.id)||histories.at(-1).id<=resume.id||
+     histories.some((m,i)=>m.params?.threadId!==lookupIds[i]||m.params?.includeTurns!==true||reply(m.id).length!==1||
+       childIds.length&&m.id!==resume.id+1+i)||
      sent.filter(m=>m.method==='turn/start').some(m=>m.id<=histories.at(-1).id))throw new Error('native_resume_original_scope_changed');
   const before=probe?.thread??reply(histories[0].id)[0]?.result?.thread;
-  verifyImplementationHistory(before,original,original.binding.workspace);
-  verifyImplementationHistory(reply(histories.at(-1).id)[0]?.result?.thread,original,binding.workspace,before);
+  verifyImplementationHistory(before,original,original.binding.workspace,undefined,probe?.children);
+  const current=histories.slice(probe?0:1).map(m=>reply(m.id)[0]?.result?.thread);
+  verifyImplementationHistory(current[0],original,binding.workspace,before,current.slice(1));
+  if('previousMessages' in original&&original.previousMessages?.length){
+    const messages:FormalMessage[]=original.previousMessages,prior=messages.at(-1)!;
+    if(prior.agents)prior.checkedItemsSha256=hash(canonical(current[0].turns.at(-1).items));
+    const prompt=sent.find(row=>row.method==='turn/start');
+    if(prompt&&binding.candidate.kind==='github-pr')checkContinuedInitial(messages,prompt.params,binding);
+  }
   const resumed=reply(resume.id);
   if(resumed.length!==1||resumed[0]?.result?.model!==original.model||resumed[0]?.result?.modelProvider!==original.modelProvider||
      !sameOwnedThread(resumed[0]?.result?.thread,binding))
@@ -1456,7 +1853,8 @@ async function capturedResumeSource(directory:string,binding:ResultBinding,sent:
 export async function readRepairSession(directory: string, stoppedComposition=false, reparseReviewResume=false) {
   return checkedRepairSession(directory,stoppedComposition,reparseReviewResume);
 }
-async function checkedRepairSession(directory:string,stoppedComposition:boolean,reparseReviewResume:boolean,completed?:Buffer){
+async function checkedRepairSession(directory:string,stoppedComposition:boolean,reparseReviewResume:boolean,completed?:Buffer,
+  predecessor?:{use:ThreadUse;retain:(value:Awaited<ReturnType<typeof capturedResumeSource>>)=>void}){
   await checkCapture(directory);
   const read = async (name: string) => JSON.parse(await readFile(join(directory, name), 'utf8'));
   const binding = await read('binding.json'), pairs = await read('reconciled-tools.json'), contract = await read('expected-requests.json'), exit = await read('exit.json');
@@ -1474,8 +1872,10 @@ async function checkedRepairSession(directory:string,stoppedComposition:boolean,
   if (exit.code !== 0 || exit.signal != null || receipt&&(hash(raw) !== receipt.rawSha256 || hash(input) !== receipt.inputSha256 || hash(await readFile(join(directory, 'expected-requests.json'))) !== receipt.contractSha256 || hash(await readFile(join(directory, 'reconciled-tools.json'))) !== receipt.reconciledSha256 || !isDeepStrictEqual(binding, receipt.binding))) throw new Error('controlled_capture_integrity_failed');
   const sent = input.toString().trim().split('\n').map(x => JSON.parse(x));
   if (!isDeepStrictEqual(canonicalReplies(sent, raw, pairs, true), canonicalReplies(contract, raw, pairs, false)) || pairs.some((x: any) => !sent.some(m => isDeepStrictEqual(m, x.response)))) throw new Error('controlled_request_contract_changed');
-  await verifyCapturedImplementationResume(directory,binding,sent,raw);
-  const parsed = parseCodexResult(raw, binding, pairs); if (parsed.status !== 'final_observed') throw new Error('controlled_result_not_final');
+  if(predecessor&&binding.nativeResumeReplyId!==undefined){
+    predecessor.retain(await capturedResumeSource(directory,binding,sent,raw,predecessor.use));
+  }else await verifyCapturedImplementationResume(directory,binding,sent,raw);
+  const parsed = parseCodexResult(raw, binding, pairs,{formalInputs:formalEchoInputs(sent)}); if (parsed.status !== 'final_observed') throw new Error('controlled_result_not_final');
   const starts=sent.filter(m=>m.method==='thread/start'),turns=sent.filter(m=>m.method==='turn/start');
   if(binding.candidate?.repository==='local/project-work-preparation'||starts.some(m=>m.params?.baseInstructions===workPreparationInstructions)||turns.some(m=>preparationSchemaFamily(m.params?.outputSchema))){
     const inputs=await read('inputs.json'),c=binding.candidate,start=starts[0],turn=turns[0];

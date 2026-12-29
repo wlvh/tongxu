@@ -68,3 +68,82 @@ test('ended formal review preserves its original record while the existing indep
  f.q.formalReviews().returned(op,stage.key,{candidateH:candidate.H,reviewedInputSha256:stage.materialSha256,verdict:'PASS',report:'Explicit storage fixture',findings:[],coverageGaps:[],ownerQuestions:[]},{role:'reviewer',inputSha256:stage.inputSha256,systemSha256:stage.systemSha256,candidate,completeCapture:true,executionKind:'fixture'},{'fixture.txt':Buffer.from('synthetic storage original')});f.q.formalReviews().completeResourcePhase(op,'formal-with-binding');const before=f.q.formalReviews().finish(op,{status:'pass',reviewKey:stage.key,candidate});
  owner.a.reserveAction('ordinary-after-formal',action,'receiver',grant.sha,await refresh());const path=join(f.root,'plan.json'),plan=JSON.parse(await readFile(path,'utf8'));plan.governance={authorityIntent:'ordinary-after-formal',resourceRequests:[]};await writeFile(path,JSON.stringify(plan));const result=await runReception(path);assert.equal(result.receiver.phase,'returned');assert.equal(await f.count(),1);assert.deepEqual(f.q.formalReviews().state(op).terminal,before.terminal);assert.equal(f.q.receiverState(op).receiver.authorityIntent,'ordinary-after-formal');
 });
+
+import {mkdir} from 'node:fs/promises';
+import {formalFixture} from './formal-round-fixture.js';
+import {FormalReviews} from '../../src/formal-review-store.js';
+
+test('formal fix refusal reads the dispatched continuation after multiple resumes and unsent writer checks',async t=>{
+ const f=await formalFixture(t);
+ const {operation}=await f.controls.prepare(f.entry.id,'fix-refusal-replay');
+ const base=f.q.formalReviews().state(operation),{directory,candidate}=base.request;
+ const round=base.executionRound,prefix='round-'+round,key=prefix+'/fix',inputSha256=hash('original fix');
+ const sessionId='original-session',originalThread='original-thread';
+ const scope={stage:{key:prefix+'/repair-scope',role:'reviewer'},dispatched:true,
+   returned:{result:{},proof:{captureSegment:2,originals:{'source-continuation.json':{sha256:hash('scope')}},
+     native:{sessionId,threadId:originalThread,company:'OpenAI'}}}};
+ const fix={stage:{key,role:'fix',candidate,inputSha256},dispatched:true,returned:null};
+ const first={operation,key,sessionId,inputSha256,priorTurnId:'original-turn',followupSha256:hash('continued once')};
+ const last={...first,priorTurnId:'resumed-turn',previousInputSha256:first.followupSha256,
+   followupSha256:hash('continued twice'),writerRefusal:[hash('account read'),hash('second account read')]};
+ // Only substitute the selected queue state. Read the actual refusal, native
+ // wire and digests through report(), without starting a model or a fix.
+ const state={...base,stages:[scope,fix],fixContinuations:[first,last],fixContinuation:last};
+ t.mock.method(FormalReviews.prototype,'state',()=>state as unknown as typeof base);
+ const path=(n:number)=>join(directory,prefix+'-correctness-initial'+'-continued'.repeat(n));
+ const capture=async(n:number,input:string,message:string,threadId=originalThread,method='thread/resume')=>{
+   const dir=path(n),turnId='refused-'+n,provider={thread:{id:threadId,sessionId},modelProvider:'openai',model:'fixture'};
+   const error={codexErrorInfo:'cyberPolicy',message};
+   const frames=(rows:unknown[])=>rows.map(row=>canonical(row)+'\n').join('');
+   const streams={'stderr.txt':'','stdin.ndjson':frames([{method,id:1,params:{threadId}},
+     {method:'turn/start',id:2,params:{threadId,input:[{type:'text',text:input}]}}]),
+     'stdout.ndjson':frames([{id:1,result:provider},{id:2,result:{turn:{id:turnId}}},
+       {method:'turn/completed',params:{threadId,turn:{id:turnId,status:'failed',items:[],error}}}])};
+   const files=Object.fromEntries(Object.entries(streams).map(([name,data])=>[name,hash(data)]));
+   const binding={run:directory,candidate,sessionId,threadId,turnIds:[turnId],nativeResumeReplyId:1};
+   const originals={'capture-status.json':{status:'complete',failure:null,files},
+     'native-cyber-refusal.json':{candidate,threadId,turnId,error,inputSha256:hash(input),model:provider.model,
+       modelProvider:provider.modelProvider,observedAt:new Date().toISOString()},
+     'thread.json':provider,'binding.json':binding,'inputs.json':[{input}]};
+   await mkdir(dir,{recursive:true,mode:0o700});
+   for(const [name,raw] of Object.entries(streams))await writeFile(join(dir,name),raw);
+   for(const [name,value] of Object.entries(originals))await writeFile(join(dir,name),canonical(value));
+   return binding;
+ };
+ const read=async()=>{
+   const report=await f.controls.report(f.entry.id,operation);
+   assert.equal(report.newModelInputs,0);
+   const stage=report.fullStages.at(-1)!;
+   assert.equal(stage.key,key);assert.equal(stage.result,null);assert.equal(stage.proof,null);
+   return 'refusal' in stage?stage.refusal:undefined;
+ };
+ // Segment 2 held the initial repair, 3 the first continuation. Two
+ // metadata-only failures consumed 4 and 5. Only 6 received the last input.
+ await capture(3,'continued once','earlier refusal');
+ await capture(7,'continued twice','unconfirmed later directory');
+ assert.equal(await read(),undefined);
+ const binding=await capture(6,'continued twice','original second continuation refusal');
+ const refusal=await read();
+ assert.equal(refusal?.message,'original second continuation refusal');
+ assert.equal(refusal.inputSha256,last.followupSha256);
+ last.inputSha256=hash('unrelated repair');
+ await assert.rejects(read(),/formal_resume_original_changed/);
+ last.inputSha256=inputSha256;
+ last.previousInputSha256=hash('wrong predecessor');
+ await assert.rejects(read(),/formal_resume_original_changed/);
+ last.previousInputSha256=first.followupSha256;
+ last.followupSha256=hash('different input');
+ assert.equal(await read(),undefined);
+ last.followupSha256=hash('continued twice');
+ const file=join(path(6),'binding.json');
+ await writeFile(file,canonical({...binding,sessionId:'different'}));
+ assert.equal(await read(),undefined);
+ await writeFile(file,canonical(binding));
+ assert.deepEqual(await read(),refusal);
+ // Each alternate capture has internally matching wire hashes and session ID.
+ await capture(6,'continued twice','wrong thread','another-thread');
+ assert.equal(await read(),undefined);
+ await capture(6,'continued twice','new thread',originalThread,'thread/start');
+ assert.equal(await read(),undefined);
+ assert.equal((await f.calls()).length,0);
+});

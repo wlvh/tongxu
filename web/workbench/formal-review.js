@@ -181,8 +181,10 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
       const phase=stage.key.split('/').at(-1),number=phase.match(/^(fact|impact)-(\d)$/);
       const name=labels[phase]||(number?(number[1]==='fact'?'OpenAI':peer)+' 核实第 '+number[2]+' 轮':phase);
       const ended=r.holdsTarget===false&&!r.controllerActive||r.executionRound&&stage.key.split('/')[0]!=='round-'+r.executionRound;
-      const status=stage.returned?'原报告已记录':ended?(stage.dispatched?'本轮已结束，未取得完整报告':'本轮已结束，未派发'):
-        stage.dispatched?'已派发，等待完整结果':'等待派发';
+      const status=stage.returned?'原报告已记录':nativeCloseout?
+        (stage.dispatched?'本轮已结清，未取得有效结果':'本轮已结清，未派发'):
+        ended?(stage.dispatched?'本轮已结束，未取得完整报告':'本轮已结束，未派发'):
+        (stage.dispatched?'已派发，等待完整结果':'等待派发');
       list.append(el('li',name+' · '+status));
     }
     if(list.children.length)row.firstChild.append(list);

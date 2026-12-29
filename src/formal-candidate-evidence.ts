@@ -1,6 +1,6 @@
 import {closeSync,constants,fstatSync,openSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
-import {dockerTerminalEvidence} from './docker-sandbox.js';
+import {dockerTerminalEvidence,failedObservationPair} from './docker-sandbox.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {parsePlan} from './verification.js';
 import {canonical} from './comparison.js';
@@ -47,13 +47,8 @@ export function proveUnstartedCandidateVerification(root:string,directory:string
         originals.push(bytes);
         return JSON.parse(bytes.toString());
       });
-      const base=['--host',plan.executor.endpoint,'--config',join(runtime,'client-config')];
-      for(const args of [['info','--format','{{json .}}'],['image','inspect',plan.executor.image]]){
-        const row=rows.find(r=>canonical(r.argv)===canonical([...base,...args]));
-        if(!row||!Number.isInteger(row.exit)||row.exit<0||!Number.isFinite(Date.parse(row.finishedAt)))
-          throw new Error('formal_original_next_verifier_unknown');
-      }
-      if(rows.every(row=>row.exit===0))throw new Error('formal_original_next_verifier_unknown');
+      failedObservationPair(rows,plan.executor.endpoint,join(runtime,'client-config'),plan.executor.image);
+
     }
     return {evidence:new Map(originals.map(bytes=>[hash(bytes),bytes])),
       nextDirectory:join(root,'verification-after-unstarted-'+hash(Buffer.concat(originals)).slice(0,24))};
@@ -166,12 +161,9 @@ export async function proveUnstartedHistoricalWork(directory:string,workspace:st
     // in a stable order across the workbench's two independent reads.
     const rows=[];
     for(const call of calls)rows.push(await read(join(runtime,call)));
-    const config=fixed.plan.executor,base=['--host',config.endpoint,'--config',join(runtime,'client-config')];
-    for(const args of [['info','--format','{{json .}}'],['image','inspect',expectedImage??config.image]]){
-      const row=rows.find(row=>canonical(row.argv)===canonical([...base,...args]));
-      if(!row||!Number.isInteger(row.exit)||!Number.isFinite(Date.parse(row.finishedAt)))throw unknown();
-    }
-    if(rows.every(row=>row.exit===0))throw unknown();
+    const config=fixed.plan.executor;
+    try{failedObservationPair(rows,config.endpoint,join(runtime,'client-config'),expectedImage??config.image);}
+    catch{throw unknown();}
   }
   return evidence;
 }

@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { hash, privateDirectory } from './snapshot.js';
 
 export const RESULT_BYTES = 16 * 1024 * 1024;
+const frameLimit=1024*1024;
 const sha = /^[0-9a-f]{64}$/, commit = /^[0-9a-f]{40}$/;
 const object = (x: any): x is Record<string, any> => x !== null && typeof x === 'object' && !Array.isArray(x);
 const text = (x: any, max = 256): x is string => typeof x === 'string' && x.length > 0 && x.length <= max && !/[\x00-\x1f]/.test(x);
@@ -160,8 +161,37 @@ export function closedReviewCommands(binding:ResultBinding,sent:any[],received:a
       (row.item.cwd===p.cwd||p.environmentId==null&&row.item.cwd==null));
   });
 }
-export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconciled: ReconciledToolCall[] = [], sequence:{allowInterruptedPredecessors?:boolean}={}) {
-  if(Object.keys(sequence).some(k=>k!=='allowInterruptedPredecessors')||sequence.allowInterruptedPredecessors!==undefined&&typeof sequence.allowInterruptedPredecessors!=='boolean')throw new Error('invalid_result_sequence_policy');
+type FormalInput={input:string;threadId?:string};
+export function formalEchoInputs(sent:readonly {method?:string;params?:any}[]):FormalInput[]{
+  const inputs:FormalInput[]=[];
+  for(const {method,params} of sent){
+    if(method!=='turn/start')continue;
+    const content=params?.input;
+    if(typeof params?.threadId!=='string'||!Array.isArray(content)||content.length!==1||
+       content[0]?.type!=='text'||typeof content[0].text!=='string')return [];
+    inputs.push({threadId:params.threadId,input:content[0].text});
+  }
+  return inputs;
+}
+
+// A large formal prompt is echoed twice by the native client. Only the exact
+// text registered for this turn can extend the frame, never an answer or tool.
+function promptEchoShape(frame:any){
+  const shape=(v:any,keys:string[])=>object(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
+  const p=frame.params,item=p.item,part=item.content?.[0],start=frame.method==='item/started';
+  return shape(frame,['method','params','emittedAtMs'])&&Number.isSafeInteger(frame.emittedAtMs)&&
+    shape(p,['threadId','turnId','item',...(start?['startedAtMs']:['completedAtMs','contentTokenCount'])])&&
+    (start?Number.isSafeInteger(p.startedAtMs):Number.isSafeInteger(p.completedAtMs)&&p.contentTokenCount===null)&&
+    shape(item,['type','id','clientId','content','startedAtMs','completedAtMs'])&&text(item.id)&&item.clientId===null&&
+    Number.isSafeInteger(item.startedAtMs)&&(start?item.completedAtMs===null:Number.isSafeInteger(item.completedAtMs))&&
+    Array.isArray(item.content)&&item.content.length===1&&shape(part,['type','text','text_elements'])&&
+    part.type==='text'&&typeof part.text==='string'&&Array.isArray(part.text_elements)&&!part.text_elements.length;
+}
+
+export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconciled: ReconciledToolCall[] = [], sequence:{allowInterruptedPredecessors?:boolean;formalInputs?:readonly FormalInput[]}={}) {
+  if(Object.keys(sequence).some(k=>k!=='allowInterruptedPredecessors'&&k!=='formalInputs')||
+    sequence.formalInputs!==undefined&&!Array.isArray(sequence.formalInputs)||
+    sequence.allowInterruptedPredecessors!==undefined&&typeof sequence.allowInterruptedPredecessors!=='boolean')throw new Error('invalid_result_sequence_policy');
   validateBinding(binding);
   if (new Set(reconciled.map(x => JSON.stringify(x.request?.id))).size !== reconciled.length || reconciled.some(x =>
     x.response?.id!==x.request?.id||!(x.request?.method==='item/tool/call'&&typeof x.response?.result?.success==='boolean'&&Array.isArray(x.response.result.contentItems)||commandApprovalPair(x,binding))))
@@ -172,6 +202,10 @@ export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconcil
   if (bytes.length > (implementation?implementationOutputBytes:formal?reviewOutputBytes:RESULT_BYTES)) throw new Error('result_input_limit');
   const gaps = new Set<string>(), turns: TurnState[] = binding.turnIds.map(id => ({ id, started: false, terminal: null, final: null, errors: [] }));
   const starts = new Map<string, unknown>(), completions = new Map<string, unknown>(), items = new Map<string, any>();
+  const formalInputs=binding.role==='reviewer'&&binding.formalMaterialPaging&&binding.candidate.kind==='github-pr'&&
+    sequence.formalInputs?.length===turns.length?sequence.formalInputs:undefined;
+  const historyAllowed=binding.nativeResumeReplyId!==undefined&&(binding.candidate.kind==='local-git'||binding.role==='reviewer'&&binding.candidate.kind==='github-pr');
+  const echoes=new Map<string,{count:number;large:boolean;start?:any;end?:any}>();
   let sessionObserved = false, waiting: string[] = [], ignored = 0, frames = 0, offset = 0;
   const invalid = (code: string) => { gaps.add(code); };
   const boundThread=(t:any)=>object(t)&&t.id===binding.threadId&&t.sessionId===binding.sessionId&&
@@ -181,19 +215,37 @@ export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconcil
     const end = bytes.indexOf(10, offset);
     if (end < 0) { invalid('trailing_incomplete_frame'); break; }
     const line = bytes.subarray(offset, end); offset = end + 1;
-    // On a bound resume only, thread/read may carry several MiB of
-    // history. It cannot establish a new turn or supply a final answer.
-    const largeHistory=line.length>1024*1024;
-    if(largeHistory&&(binding.nativeResumeReplyId===undefined||
-      binding.candidate.kind!=='local-git'&&!(binding.role==='reviewer'&&binding.candidate.kind==='github-pr'))){
+    const large=line.length>frameLimit;
+    if(large&&!historyAllowed&&!(formalInputs&&line.length<=RESULT_BYTES)){
       invalid('result_frame_limit');break;
     }
     let m: any;
-    try { const value = new TextDecoder('utf-8', { fatal: true }).decode(line); if (!value.trim()) continue; m = JSON.parse(value); }
+    try {
+      const value = new TextDecoder('utf-8', { fatal: true }).decode(line);
+      if(!value.trim()){
+        if(large){invalid('result_frame_limit');break;}
+        continue;
+      }
+      m = JSON.parse(value);
+    }
     catch { invalid('invalid_result_json_or_utf8'); break; }
     frames++;
     if (!object(m)) { invalid('invalid_result_message'); continue; }
-    if(largeHistory&&(Object.hasOwn(m,'method')||Object.hasOwn(m,'error')||!Number.isSafeInteger(m.id)||m.result?.thread?.id!==binding.threadId||
+    const p=m.params;
+    if(formalInputs&&p?.threadId===binding.threadId&&p.item?.type==='userMessage'&&
+       (m.method==='item/started'||m.method==='item/completed')&&turns.some(t=>t.id===p.turnId&&t.started&&!t.terminal)){
+      // Track both halves even if just one of them crosses the byte threshold.
+      const pair=echoes.get(p.turnId)??{count:0,large:false};
+      pair.count++;
+      pair.large||=large;
+      if(m.method==='item/started'&&pair.count===1)pair.start=m;
+      if(m.method==='item/completed'&&pair.count===2)pair.end=m;
+      echoes.set(p.turnId,pair);
+      // Only the original text contributes to the extra bytes, not padding.
+      if(large&&(line.length>RESULT_BYTES||!promptEchoShape(m)||line.length!==Buffer.byteLength(JSON.stringify(m)))){
+        invalid('result_frame_limit');break;
+      }
+    }else if(large&&(!historyAllowed||Object.hasOwn(m,'method')||Object.hasOwn(m,'error')||!Number.isSafeInteger(m.id)||m.result?.thread?.id!==binding.threadId||
        m.result.thread.sessionId!==binding.sessionId||!Array.isArray(m.result.thread.turns))){
       invalid('result_frame_limit');break;
     }
@@ -207,7 +259,6 @@ export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconcil
       }else ignored++;
       continue;
     }
-    const p = m.params;
     if (!object(p)) { invalid('invalid_notification_params'); continue; }
     if (m.method === 'thread/started') {
       const t = p.thread;
@@ -292,6 +343,20 @@ export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconcil
     } else ignored++;
   }
   if (!sessionObserved) invalid('root_session_not_observed');
+  if(formalInputs)for(const [index,turn] of turns.entries()){
+    const pair=echoes.get(turn.id),expected=formalInputs[index];
+    if(!pair?.large){
+      if(turn.terminal==='completed'&&typeof expected?.input==='string'&&Buffer.byteLength(expected.input)>frameLimit)
+        invalid('result_frame_limit');
+      continue;
+    }
+    if(!expected||typeof expected.input!=='string'||!expected.input||
+       expected.threadId!==undefined&&expected.threadId!==binding.threadId||
+       pair.count!==2||!pair.start||!pair.end||!promptEchoShape(pair.start)||!promptEchoShape(pair.end)||
+       pair.start.params.item.content[0].text!==expected.input||pair.end.params.item.content[0].text!==expected.input||
+       pair.start.params.item.id!==pair.end.params.item.id)
+      invalid('result_frame_limit');
+  }
   if (!turns.length) invalid('no_model_turn_registered');
   for (const t of turns) {
     if (!t.started) invalid('registered_turn_not_started');

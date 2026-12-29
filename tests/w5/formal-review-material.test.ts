@@ -193,3 +193,20 @@ test('head source aliases share verified ranges without changing prior deliverie
  pages.sources[0]={...head,sha256:'0'.repeat(64)};
  await assert.rejects(run([direct,listed]),/formal_material_page_changed/);
 });
+
+test('both review inputs bind a candidate-specific reference without inlining or trusting historical logs',async t=>{
+ const {request}=await fixture(t),root=await realpath(await mkdtemp(join(tmpdir(),'review-evidence-')));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const {checkReviewEvidence}=await import('../../src/formal-review-material.js');
+ const data='history only: private content',name='prior.txt',path=join(root,'index.json');
+ await writeFile(join(root,name),data);
+ const raw=canonical({...request.candidate,files:[{path:name,bytes:Buffer.byteLength(data),sha256:hash(data)}]});
+ await writeFile(path,raw);
+ const reviewEvidence={path,sha256:hash(raw)},m=await formalReviewMaterial({...request,reviewEvidence});
+ assert.deepEqual(m.reviewEvidence,reviewEvidence);assert.ok(!canonical(m).includes(data));
+ await assert.rejects(checkReviewEvidence({...request.candidate,H:request.candidate.B},reviewEvidence),/review_evidence_changed/);
+ await writeFile(join(root,name),'different');
+ await assert.rejects(checkReviewEvidence(request.candidate,reviewEvidence),/review_evidence_changed/);
+ await writeFile(path,raw+' ');
+ await assert.rejects(formalReviewMaterial({...request,reviewEvidence}),/review_evidence_changed/);
+});

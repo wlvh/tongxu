@@ -314,3 +314,28 @@ test('the formal panel distinguishes finished rounds and an unrun test from acti
   }
   assert.equal(p.fetchCalls.length,0);
 });
+
+test('a closed review keeps prior reports and stops advertising an invalid reply as still running',async()=>{
+ const f=await page();
+ f.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));
+ const render=(reason:string,closed:boolean)=>{
+   const request={operation:'original',phase:closed?'needs_evidence':'waiting',round:1,workflowRevision:'fixed',
+     formalPeerCompany:'Google',detail:{reason},holdsTarget:!closed,resourcesSettled:closed,
+     candidate:{H:'a'.repeat(40),B:'b'.repeat(40),target:'main',pr:1},
+     stages:[{key:'round-1/impact-0',dispatched:true,returned:true},
+       {key:'round-1/impact-0-part-2',dispatched:true,returned:false}]};
+   const entry={source:'project',id:'registered',requests:[request]};
+   f.run('Object.assign(formalData(),'+JSON.stringify({entries:[entry],available:true,loaded:true})+')');
+   type Element={textContent:string;children:Element[]};
+   const collect=(node:Element):string[]=>[node.textContent,...node.children.flatMap(collect)];
+   return collect(f.run("formalReviewPanel('project')")).join('\n');
+ };
+ for(const reason of ['formal_agy_response_format_invalid','formal_agy_response_missing','native_model_refused','formal_original_native_turn_interrupted']){
+   assert.match(render(reason,false),/等待完整结果/);
+   const closed=render(reason,true);
+   assert.match(closed,/原报告已记录/);
+   assert.match(closed,/本轮已结清，未取得有效结果/);
+   assert.match(closed,/查看完整原报告/);
+   assert.doesNotMatch(closed,/等待完整结果|占用该目标分支|正式 PASS/);
+ }
+});
